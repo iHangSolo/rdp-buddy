@@ -1,0 +1,1160 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RDP Buddy - {{ config.get("libvirt_uri", "fnOS VM Management") }}</title>
+    <script src="/static/vendor/tailwindcss.js"></script>
+    <style>
+        /* ===== Theme Variables ===== */
+        :root {
+            --bg: #f3f4f6;
+            --bg-card: rgba(255,255,255,0.72);
+            --bg-card-hover: rgba(255,255,255,0.90);
+            --bg-glass: rgba(255,255,255,0.60);
+            --bg-nav: rgba(243,244,246,0.82);
+            --border: rgba(0,0,0,0.06);
+            --border-hover: rgba(0,0,0,0.12);
+            --text-primary: #111827;
+            --text-secondary: #6b7280;
+            --text-tertiary: #9ca3af;
+            --accent: #2563eb;
+            --accent-soft: rgba(37,99,235,0.10);
+            --accent-text: #2563eb;
+            --success: #059669;
+            --success-soft: rgba(5,150,105,0.10);
+            --warning: #d97706;
+            --warning-soft: rgba(217,119,6,0.10);
+            --danger: #dc2626;
+            --danger-soft: rgba(220,38,38,0.10);
+            --shadow: rgba(0,0,0,0.04);
+            --input-bg: #ffffff;
+            --input-border: #d1d5db;
+            --label-color: #4b5563;
+            --modal-bg: #ffffff;
+            --modal-border: #e5e7eb;
+            --modal-section: #f3f4f6;
+            --modal-item: #ffffff;
+        }
+        .dark {
+            --bg: #0a0a0b;
+            --bg-card: rgba(20,20,22,0.75);
+            --bg-card-hover: rgba(28,28,32,0.85);
+            --bg-glass: rgba(16,16,18,0.75);
+            --bg-nav: rgba(10,10,11,0.85);
+            --border: rgba(255,255,255,0.05);
+            --border-hover: rgba(255,255,255,0.10);
+            --text-primary: #f3f4f6;
+            --text-secondary: #9ca3af;
+            --text-tertiary: #6b7280;
+            --accent: #608bff;
+            --accent-soft: rgba(96,139,255,0.10);
+            --accent-text: #93b4ff;
+            --success: #34d399;
+            --success-soft: rgba(52,211,153,0.10);
+            --warning: #fbbf24;
+            --warning-soft: rgba(251,191,36,0.10);
+            --danger: #f87171;
+            --danger-soft: rgba(248,113,113,0.10);
+            --shadow: rgba(0,0,0,0.20);
+            --input-bg: #1c1c22;
+            --input-border: #2d2d35;
+            --label-color: #a1a1aa;
+            --modal-bg: #111113;
+            --modal-border: #232329;
+            --modal-section: #161619;
+            --modal-item: #1a1a1e;
+        }
+
+        * { font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif; }
+
+        body {
+            background: var(--bg);
+            color: var(--text-primary);
+            transition: background 0.3s ease, color 0.3s ease;
+            min-height: 100vh;
+        }
+
+        .nav-blur {
+            background: var(--bg-nav);
+            backdrop-filter: blur(24px);
+            -webkit-backdrop-filter: blur(24px);
+            border-bottom: 1px solid var(--border);
+            transition: background 0.3s ease, border-color 0.3s ease;
+        }
+
+        .glass {
+            background: var(--bg-glass);
+            backdrop-filter: blur(20px);
+            -webkit-backdrop-filter: blur(20px);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            transition: all 0.3s ease;
+        }
+        .glass-hover {
+            background: var(--bg-card);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            transition: all 0.25s ease;
+        }
+        .glass-hover:hover {
+            background: var(--bg-card-hover);
+            border-color: var(--border-hover);
+            box-shadow: 0 8px 30px var(--shadow);
+        }
+
+        .tab-base {
+            padding: 6px 16px; font-size: 13px; font-weight: 500;
+            border-radius: 8px; transition: all 0.2s ease; cursor: pointer;
+        }
+        .tab-active { background: var(--accent-soft); color: var(--accent-text); }
+        .tab-inactive { color: var(--text-tertiary); }
+        .tab-inactive:hover { color: var(--text-primary); background: var(--accent-soft); }
+
+        .status-dot {
+            width: 14px; height: 14px; border-radius: 50%; display: inline-block;
+            position: relative; flex-shrink: 0;
+        }
+        .status-dot::after {
+            content: ''; position: absolute; inset: -3px; border-radius: 50%;
+            animation: pulse-ring 2.5s ease-out infinite;
+        }
+        .status-running { background: var(--success); }
+        .status-running::after { background: var(--success-soft); }
+        .status-paused { background: var(--warning); }
+        .status-paused::after { background: var(--warning-soft); }
+        .status-off { background: var(--danger); }
+        .status-off::after { background: var(--danger-soft); }
+        .status-unknown { background: var(--text-tertiary); }
+        .status-unknown::after { display: none; }
+
+        @keyframes pulse-ring {
+            0%   { transform: scale(1); opacity: 0.5; }
+            100% { transform: scale(2); opacity: 0; }
+        }
+
+        .btn-solid {
+            background: var(--accent); color: white; font-weight: 600; border: none;
+            border-radius: 9px; transition: all 0.2s ease; cursor: pointer;
+        }
+        .btn-solid:hover { opacity: 0.9; box-shadow: 0 4px 16px rgba(37,99,235,0.20); }
+        .btn-solid:active { transform: scale(0.97); }
+        .btn-solid:disabled { opacity: 0.35; cursor: not-allowed; }
+        .btn-solid:disabled:active { transform: none; }
+
+        .btn-ghost {
+            background: transparent; border: 1px solid var(--border);
+            color: var(--text-secondary); border-radius: 9px;
+            transition: all 0.2s ease; cursor: pointer;
+        }
+        .btn-ghost:hover { border-color: var(--border-hover); color: var(--text-primary); background: var(--accent-soft); }
+        .btn-ghost:active { transform: scale(0.97); }
+
+        .btn-soft {
+            background: var(--accent-soft); color: var(--accent-text); border: none;
+            border-radius: 9px; font-weight: 500; transition: all 0.2s ease; cursor: pointer;
+        }
+        .btn-soft:hover { opacity: 0.85; }
+        .btn-soft:active { transform: scale(0.97); }
+
+        .btn-danger-soft {
+            background: var(--danger-soft); color: var(--danger); border: none;
+            border-radius: 9px; transition: all 0.2s ease; cursor: pointer;
+        }
+        .btn-danger-soft:hover { opacity: 0.85; }
+        .btn-danger-soft:active { transform: scale(0.97); }
+
+        .log-line {
+            padding: 6px 10px; border-radius: 6px;
+            display: flex; align-items: center; gap: 10px; font-size: 13px;
+            transition: background 0.12s;
+        }
+        .log-line:hover { background: var(--accent-soft); }
+        .log-time {
+            color: var(--text-tertiary); font-variant-numeric: tabular-nums;
+            width: 140px; flex-shrink: 0; font-size: 12px; white-space: nowrap;
+        }
+
+        .theme-btn {
+            width: 36px; height: 36px; border-radius: 10px;
+            border: 1px solid var(--border); background: transparent;
+            color: var(--text-secondary); cursor: pointer;
+            transition: all 0.2s ease;
+            display: flex; align-items: center; justify-content: center;
+        }
+        .theme-btn:hover { border-color: var(--border-hover); color: var(--text-primary); background: var(--accent-soft); }
+
+        .input-line {
+            background: var(--input-bg); border: 1px solid var(--input-border);
+            border-radius: 9px; color: var(--text-primary); font-size: 14px;
+            padding: 9px 13px; outline: none; transition: all 0.2s ease; width: 100%;
+            box-sizing: border-box;
+        }
+        .input-line:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+        .input-line::placeholder { color: var(--text-tertiary); }
+        select.input-line {
+            appearance: none;
+            background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+            background-repeat: no-repeat;
+            background-position: right 10px center;
+            padding-right: 32px;
+            cursor: pointer;
+        }
+
+        ::-webkit-scrollbar { width: 4px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+
+        .toggle-track {
+            width: 38px; height: 22px; background: var(--border);
+            border-radius: 11px; position: relative; cursor: pointer;
+            transition: background 0.25s ease; flex-shrink: 0;
+        }
+        .toggle-track.on { background: var(--accent); }
+        .toggle-track::after {
+            content: ''; position: absolute; top: 2px; left: 2px;
+            width: 18px; height: 18px; background: white; border-radius: 50%;
+            transition: transform 0.25s ease; box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+        }
+        .toggle-track.on::after { transform: translateX(16px); }
+
+        .detail-label {
+            font-size: 11px; font-weight: 500; color: var(--text-tertiary);
+            text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px;
+        }
+
+        .toast-enter { animation: slideDown 0.3s ease forwards; }
+        @keyframes slideDown {
+            from { opacity: 0; transform: translateY(-8px); }
+            to   { opacity: 1; transform: translateY(0); }
+        }
+
+        .modal-overlay {
+            background: rgba(0,0,0,0.40); backdrop-filter: blur(6px);
+            -webkit-backdrop-filter: blur(6px);
+        }
+
+        .fade-in { animation: fadeIn 0.2s ease; }
+        @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+
+        .live-dot {
+            width: 6px; height: 6px; border-radius: 50%; background: var(--success);
+            animation: live-pulse 1.5s ease-in-out infinite;
+        }
+        @keyframes live-pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.3; }
+        }
+    </style>
+</head>
+<body>
+
+    <!-- ===== Navigation ===== -->
+    <header class="nav-blur sticky top-0 z-40">
+        <div class="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between">
+            <div class="flex items-center gap-3">
+                <div class="w-8 h-8 rounded-lg flex items-center justify-center text-sm font-bold"
+                     style="background:var(--accent-soft);color:var(--accent-text);">R</div>
+                <span class="font-bold text-base tracking-tight" style="color:var(--text-primary);">RDP Buddy</span>
+                <span class="text-xs" style="color:var(--label-color);">v2</span>
+            </div>
+            <div class="flex gap-1" id="vm-tabs">
+                <!-- rendered by JS -->
+            </div>
+            <div class="flex items-center gap-2">
+                <button class="theme-btn" onclick="toggleTheme()" id="theme-toggle" title="切换主题">
+                    <svg id="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+                    <svg id="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+                </button>
+                <button class="theme-btn" onclick="openSettings()" title="设置">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                </button>
+            </div>
+        </div>
+    </header>
+
+    <!-- ===== Main ===== -->
+    <main class="max-w-6xl mx-auto px-6 py-8 space-y-6">
+
+        <!-- ===== Status Card ===== -->
+        <div class="glass-hover p-6" id="status-card">
+            <div class="flex items-start gap-8" id="vm-panel-empty" style="display:none;">
+                <div class="w-full text-center py-8">
+                    <p class="text-sm" style="color:var(--label-color);">暂无虚拟机配置</p>
+                    <button onclick="openSettings()" class="btn-soft mt-3 px-4 py-2 text-sm">前往配置</button>
+                </div>
+            </div>
+            <div class="flex items-start gap-8" id="vm-panel-content">
+                <!-- Left: Status + Actions -->
+                <div class="flex flex-col items-center gap-3 min-w-[130px]">
+                    <span id="status-dot" class="status-dot status-unknown"></span>
+                    <span id="status-text" class="text-sm font-semibold" style="color:var(--label-color);">—</span>
+                    <div class="flex flex-col gap-2 w-full">
+                        <button class="btn-solid w-full px-4 py-2.5 text-sm flex items-center justify-center gap-2 disabled:opacity-30 disabled:cursor-not-allowed" id="btn-wake" disabled>
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                            唤醒
+                        </button>
+                        <button class="btn-ghost w-full px-4 py-2.5 text-sm flex items-center justify-center gap-2 disabled:opacity-30 disabled:cursor-not-allowed" id="btn-sleep" disabled>
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+                            挂起
+                        </button>
+                    </div>
+                    <button class="btn-ghost w-full px-3 py-2 text-xs flex items-center justify-center gap-1.5 disabled:opacity-30 disabled:cursor-not-allowed" id="btn-download" disabled>
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                        下载脚本
+                    </button>
+                    <label class="flex items-center gap-2 text-xs" style="color:var(--label-color);cursor:pointer;">
+                        <input type="checkbox" id="chk-include-sleep" checked
+                               style="accent-color:var(--accent);" class="rounded">
+                        含休眠
+                    </label>
+                </div>
+
+                <!-- Right: Details -->
+                <div class="flex-1">
+                    <div class="flex items-center gap-3 mb-5 flex-wrap">
+                        <h2 class="text-xl font-bold" style="color:var(--text-primary);" id="vm-name">—</h2>
+                        <span class="text-xs font-mono px-2 py-0.5 rounded" id="vm-id-badge"
+                              style="background:var(--accent-soft);color:var(--accent-text);">—</span>
+                        <span class="text-xs font-mono px-2 py-0.5 rounded" id="vm-filter-badge" style="display:none;"></span>
+                    </div>
+                    <div class="grid grid-cols-3 gap-x-8 gap-y-4">
+                        <div>
+                            <p class="detail-label">IP</p>
+                            <p class="text-sm font-mono" style="color:var(--text-primary);" id="vm-ip">—</p>
+                        </div>
+                        <div>
+                            <p class="detail-label">代理端口</p>
+                            <p class="text-sm font-mono" style="color:var(--text-primary);" id="vm-port">—</p>
+                        </div>
+                        <div>
+                            <p class="detail-label">休眠模式</p>
+                            <p class="text-sm" style="color:var(--text-primary);" id="vm-suspend">—</p>
+                        </div>
+                        <div>
+                            <p class="detail-label">空闲超时</p>
+                            <p class="text-sm" style="color:var(--text-primary);" id="vm-idle">—</p>
+                        </div>
+                        <div>
+                            <p class="detail-label">自动唤醒</p>
+                            <p class="text-sm" id="vm-autowake" style="color:var(--label-color);">—</p>
+                        </div>
+                        <div>
+                            <p class="detail-label">RDP 会话</p>
+                            <p class="text-sm" id="vm-rdp-status" style="color:var(--label-color);">—</p>
+                        </div>
+                        <div>
+                            <p class="detail-label">最近活动</p>
+                            <p class="text-sm" id="vm-last-activity" style="color:var(--label-color);">—</p>
+                        </div>
+                        <div>
+                            <p class="detail-label">宿主机</p>
+                            <p class="text-sm font-mono" style="color:var(--text-primary);" id="vm-host">—</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ===== Toast ===== -->
+        <div id="toast" class="hidden glass px-4 py-3 flex items-center gap-3 toast-enter" style="border-left:3px solid var(--success);">
+            <span class="text-sm" id="toast-msg" style="color:var(--text-primary);"></span>
+        </div>
+
+        <!-- ===== Logs ===== -->
+        <div class="glass overflow-hidden">
+            <div class="flex items-center justify-between px-5 py-3.5" style="border-bottom:1px solid var(--border);">
+                <div class="flex items-center gap-2.5">
+                    <span class="text-sm font-semibold" style="color:var(--text-primary);">运行日志</span>
+                    <div class="live-dot" id="log-live-dot"></div>
+                </div>
+                <div class="flex items-center gap-3">
+                    <button onclick="clearLogs()" class="text-xs btn-soft px-2.5 py-1">清空</button>
+                    <span class="text-xs" style="color:var(--label-color);">5s 刷新</span>
+                </div>
+            </div>
+            <div class="p-2 max-h-[320px] overflow-y-auto space-y-0.5" id="log-container">
+                <p class="text-xs text-center py-6" style="color:var(--label-color);" id="log-empty">暂无日志</p>
+            </div>
+        </div>
+    </main>
+
+    <!-- ===== Settings Modal ===== -->
+    <div id="settings-modal" class="fixed inset-0 z-50 hidden flex items-center justify-center p-4" style="background:rgba(0,0,0,0.5);" onclick="closeSettingsOutside(event)">
+        <div class="max-w-xl w-full overflow-y-auto shadow-2xl" onclick="event.stopPropagation()"
+             style="background:var(--modal-bg);border:1px solid var(--modal-border);border-radius:16px;max-height:90vh;">
+
+            <!-- Header -->
+            <div class="flex items-center justify-between px-6 py-4" style="border-bottom:1px solid var(--modal-border);">
+                <h2 class="text-base font-bold" style="color:var(--text-primary);">配置中心</h2>
+                <button onclick="closeSettings()" class="w-8 h-8 rounded-lg flex items-center justify-center" style="color:var(--text-tertiary);">✕</button>
+            </div>
+
+            <div class="p-6 space-y-6">
+
+                <!-- Global -->
+                <div class="p-4 rounded-xl" style="background:var(--modal-section);">
+                    <h3 class="text-sm font-semibold mb-4" style="color:var(--text-primary);">全局设置</h3>
+                    <div class="grid grid-cols-2 gap-4">
+                        <div class="col-span-2">
+                            <label class="text-xs font-medium" style="color:var(--label-color);display:block;margin-bottom:5px;">libvirt URI</label>
+                            <input id="s-libvirt-uri" class="input-line" value="qemu:///system">
+                        </div>
+                        <div>
+                            <label class="text-xs font-medium" style="color:var(--label-color);display:block;margin-bottom:5px;">Web 端口 <span style="font-weight:normal;color:var(--text-tertiary);">(改需重启)</span></label>
+                            <input id="s-web-port" class="input-line" type="number">
+                        </div>
+                        <div>
+                            <label class="text-xs font-medium" style="color:var(--label-color);display:block;margin-bottom:5px;">轮询间隔 <span style="font-weight:normal;color:var(--text-tertiary);">(秒)</span></label>
+                            <input id="s-poll-interval" class="input-line" type="number">
+                        </div>
+                        <div class="col-span-2">
+                            <label class="text-xs font-medium" style="color:var(--label-color);display:block;margin-bottom:5px;">宿主机地址 <span style="font-weight:normal;color:var(--text-tertiary);">(脚本用，留空自动检测)</span></label>
+                            <input id="s-web-host" class="input-line" placeholder="192.168.123.165:9090">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Auth + Debug -->
+                <div class="p-4 rounded-xl" style="background:var(--modal-section);">
+                    <h3 class="text-sm font-semibold mb-4" style="color:var(--text-primary);">安全</h3>
+                    <div class="grid grid-cols-2 gap-4 mb-4">
+                        <input id="s-web-username" class="input-line" placeholder="用户名">
+                        <input id="s-web-password" class="input-line" type="password" placeholder="密码">
+                    </div>
+                    <div class="flex items-center justify-between pt-3" style="border-top:1px solid var(--modal-border);">
+                        <div>
+                            <p class="text-sm" style="color:var(--text-primary);">调试日志</p>
+                            <p class="text-xs" style="color:var(--text-tertiary);">显示 virsh 命令执行详情</p>
+                        </div>
+                        <div id="s-debug-toggle" class="toggle-track" onclick="this.classList.toggle('on')"></div>
+                    </div>
+                </div>
+
+                <!-- VM List -->
+                <div class="p-4 rounded-xl" style="background:var(--modal-section);">
+                    <div class="flex items-center justify-between mb-3">
+                        <h3 class="text-sm font-semibold" style="color:var(--text-primary);">虚拟机列表</h3>
+                        <button onclick="addVm()" class="btn-soft px-3 py-1.5 text-xs">+ 添加</button>
+                    </div>
+                    <div id="vm-list" class="space-y-2">
+                        <!-- rendered by JS -->
+                    </div>
+                    <p id="vm-list-empty" class="text-xs text-center py-4" style="color:var(--text-tertiary);display:none;">还没有虚拟机，点 "+ 添加" 创建</p>
+                </div>
+
+            </div>
+
+            <!-- Footer -->
+            <div class="flex items-center justify-between px-6 py-4" style="border-top:1px solid var(--modal-border);">
+                <button onclick="testVirsh()" class="text-xs btn-ghost px-3 py-1.5 flex items-center gap-1.5" id="test-virsh-btn">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                    测试连接
+                </button>
+                <div class="flex gap-3">
+                    <button onclick="resetConfig()" class="text-xs btn-ghost px-4 py-2">恢复默认</button>
+                    <button onclick="saveConfig()" class="btn-solid px-5 py-2 text-sm flex items-center gap-2">保存配置</button>
+                </div>
+            </div>
+
+            <!-- Test result -->
+            <div id="test-result" class="hidden px-6 py-3 text-xs whitespace-pre-wrap" style="border-top:1px solid var(--modal-border);color:var(--text-secondary);"></div>
+        </div>
+    </div>
+
+    <!-- ============================================================ -->
+    <!-- ===== JavaScript ===== -->
+    <!-- ============================================================ -->
+    <script>
+        // ====== Initial config from server ======
+        let allConfig = {{ config | tojson | safe }};
+        let selectedVmId = null;
+        let editingVmId = null;
+        let vmFormCounter = 0;
+        let logPollTimer = null;
+        let sessionTickTimer = null;
+        let sessionState = {
+            rdpActive: false,
+            activeConnections: 0,
+            activeSince: null,
+            lastActivity: null,
+            idleTimeoutMinutes: 0,
+            vmState: '',
+        };
+
+        // ====== Theme ======
+        function getPreferredTheme() {
+            const stored = localStorage.getItem('rdp-buddy-theme');
+            if (stored) return stored;
+            return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+        }
+        function applyTheme(theme) {
+            if (theme === 'light') {
+                document.documentElement.classList.remove('dark');
+            } else {
+                document.documentElement.classList.add('dark');
+            }
+            document.getElementById('icon-sun').style.display = theme === 'light' ? 'none' : 'block';
+            document.getElementById('icon-moon').style.display = theme === 'light' ? 'block' : 'none';
+        }
+        function toggleTheme() {
+            const isDark = document.documentElement.classList.contains('dark');
+            const next = isDark ? 'light' : 'dark';
+            applyTheme(next);
+            localStorage.setItem('rdp-buddy-theme', next);
+        }
+        applyTheme(getPreferredTheme());
+
+        // ====== Utility ======
+        function escHtml(text) {
+            if (!text) return '';
+            const d = document.createElement('div');
+            d.textContent = text;
+            return d.innerHTML;
+        }
+
+        function formatTs(ts) {
+            if (!ts) return '—';
+            const d = new Date(ts * 1000);
+            if (Number.isNaN(d.getTime())) return '—';
+            return d.toLocaleString();
+        }
+
+        function formatDuration(totalSeconds) {
+            const s = Math.max(0, Math.floor(totalSeconds || 0));
+            const hh = String(Math.floor(s / 3600)).padStart(2, '0');
+            const mm = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+            const ss = String(s % 60).padStart(2, '0');
+            return hh + ':' + mm + ':' + ss;
+        }
+
+        function normalizeFilterChecks(vm) {
+            const c = (vm && vm.rdp_filter_checks) || {};
+            return {
+                tpkt: c.tpkt !== false,
+                x224: c.x224 !== false,
+                negotiation: !!c.negotiation,
+            };
+        }
+
+        function getFilterBadgeText(vm) {
+            if (!vm || vm.rdp_filter === false) return '';
+            const checks = normalizeFilterChecks(vm);
+            const enabled = [];
+            if (checks.tpkt) enabled.push('TPKT');
+            if (checks.x224) enabled.push('X.224');
+            if (checks.negotiation) enabled.push('NEG');
+            return enabled.length > 0 ? 'RDP 过滤 · ' + enabled.join('/') : 'RDP 过滤';
+        }
+
+        function renderRdpStatus() {
+            const rdpStatus = document.getElementById('vm-rdp-status');
+            if (!rdpStatus) return;
+            if (sessionState.rdpActive) {
+                const seconds = sessionState.activeSince
+                    ? (Date.now() / 1000) - sessionState.activeSince
+                    : 0;
+                rdpStatus.innerHTML = '<span style="color:var(--success)">会话中</span> · '
+                    + sessionState.activeConnections + ' 连接 · '
+                    + formatDuration(seconds);
+            } else {
+                const vmState = (sessionState.vmState || '').toLowerCase();
+                if (vmState.includes('paused')) {
+                    rdpStatus.innerHTML = '<span style="color:var(--warning)">已挂起</span>';
+                    return;
+                }
+                if (vmState.includes('saved') || vmState.includes('shut off')) {
+                    rdpStatus.innerHTML = '<span style="color:var(--danger)">未运行</span>';
+                    return;
+                }
+                const idleSeconds = sessionState.lastActivity
+                    ? Math.max(0, (Date.now() / 1000) - sessionState.lastActivity)
+                    : 0;
+                rdpStatus.innerHTML = '<span style="color:var(--text-tertiary)">空闲中</span> · '
+                    + formatDuration(idleSeconds);
+            }
+        }
+
+        function startSessionTicker() {
+            if (sessionTickTimer) clearInterval(sessionTickTimer);
+            sessionTickTimer = setInterval(() => {
+                renderRdpStatus();
+            }, 1000);
+        }
+
+        function toggleVmPanels() {
+            const hasVms = allConfig.vms && allConfig.vms.length > 0;
+            document.getElementById('vm-panel-empty').style.display = hasVms ? 'none' : 'flex';
+            document.getElementById('vm-panel-content').style.display = hasVms ? 'flex' : 'none';
+        }
+
+        // ====== VM Tabs ======
+        function renderVmTabs() {
+            const container = document.getElementById('vm-tabs');
+            const vms = allConfig.vms || [];
+            if (vms.length === 0) {
+                container.innerHTML = '<span class="text-xs" style="color:var(--label-color);">未配置 VM</span>';
+                return;
+            }
+            container.innerHTML = vms.map(vm => {
+                const active = vm.id === selectedVmId;
+                const statusClass = active ? 'tab-active' : 'tab-inactive';
+                const dotColor = active ? 'var(--success)' : 'var(--text-tertiary)';
+                return `<div class="tab-base ${statusClass} flex items-center gap-2" onclick="selectVm('${escHtml(vm.id)}')">
+                    <span class="w-1.5 h-1.5 rounded-full" style="background:${dotColor};"></span>
+                    ${escHtml(vm.id)}
+                </div>`;
+            }).join('');
+        }
+
+        // ====== VM Selection ======
+        function selectVm(id) {
+            selectedVmId = id;
+            const vm = (allConfig.vms || []).find(v => v.id === id);
+            if (!vm) return;
+            toggleVmPanels();
+            renderVmTabs();
+            updateVmDisplay(vm);
+            fetchVmState(id);
+            document.getElementById('btn-wake').disabled = false;
+            document.getElementById('btn-sleep').disabled = false;
+            document.getElementById('btn-download').disabled = false;
+        }
+
+        function updateVmDisplay(vm) {
+            document.getElementById('vm-name').innerText = vm.name || vm.id;
+            document.getElementById('vm-id-badge').innerText = vm.id;
+            document.getElementById('vm-ip').innerText = vm.ip || '—';
+            document.getElementById('vm-port').innerHTML = (vm.rdp_port || '—') + ' <span style="color:var(--text-tertiary)">→</span> ' + (vm.vm_port || '—');
+            document.getElementById('vm-suspend').innerText = vm.suspend_mode || '—';
+            document.getElementById('vm-idle').innerText = (vm.idle_timeout || 0) > 0 ? vm.idle_timeout + ' 分钟' : '关闭';
+            document.getElementById('vm-autowake').innerHTML = vm.auto_wake
+                ? '<span style="color:var(--success)">已启用</span>'
+                : '<span style="color:var(--text-tertiary)">已关闭</span>';
+            sessionState = {
+                rdpActive: false,
+                activeConnections: 0,
+                activeSince: null,
+                lastActivity: null,
+                idleTimeoutMinutes: vm.idle_timeout || 0,
+                vmState: '',
+            };
+            document.getElementById('vm-rdp-status').innerHTML =
+                '<span style="color:var(--text-tertiary)">查询中</span>';
+            document.getElementById('vm-last-activity').innerText = '—';
+
+            // Filter badge
+            const badge = document.getElementById('vm-filter-badge');
+            if (vm.rdp_filter !== false) {
+                badge.style.display = 'inline-block';
+                badge.style.background = 'var(--success-soft)';
+                badge.style.color = 'var(--success)';
+                badge.innerText = getFilterBadgeText(vm);
+            } else {
+                badge.style.display = 'none';
+            }
+            // Host
+            const host = allConfig.web_host || window.location.host;
+            document.getElementById('vm-host').innerText = host;
+        }
+
+        // ====== State Polling ======
+        async function fetchVmState(vmId) {
+            const target = vmId || selectedVmId;
+            if (!target) return;
+            try {
+                const res = await fetch('/api/vm/' + encodeURIComponent(target) + '/state');
+                const data = await res.json();
+                const state = (data.state || '').toLowerCase();
+                const statusText = document.getElementById('status-text');
+                const dot = document.getElementById('status-dot');
+                statusText.innerText = data.state || '—';
+                dot.className = 'status-dot';
+                if (state.includes('running')) {
+                    dot.classList.add('status-running');
+                    statusText.style.color = 'var(--success)';
+                } else if (state.includes('paused')) {
+                    dot.classList.add('status-paused');
+                    statusText.style.color = 'var(--warning)';
+                } else if (state.includes('shut off') || state.includes('saved')) {
+                    dot.classList.add('status-off');
+                    statusText.style.color = 'var(--danger)';
+                } else {
+                    dot.classList.add('status-unknown');
+                    statusText.style.color = 'var(--text-tertiary)';
+                }
+
+                sessionState = {
+                    rdpActive: !!data.rdp_active,
+                    activeConnections: data.active_connections || 0,
+                    activeSince: data.active_since || null,
+                    lastActivity: data.last_activity || null,
+                    idleTimeoutMinutes: (((allConfig.vms || []).find(v => v.id === target) || {}).idle_timeout) || 0,
+                    vmState: state,
+                };
+                renderRdpStatus();
+                document.getElementById('vm-last-activity').innerText = formatTs(data.last_activity);
+            } catch (e) {
+                document.getElementById('status-text').innerText = '获取失败';
+                document.getElementById('status-dot').className = 'status-dot status-unknown';
+                sessionState = {
+                    rdpActive: false,
+                    activeConnections: 0,
+                    activeSince: null,
+                    lastActivity: null,
+                    idleTimeoutMinutes: sessionState.idleTimeoutMinutes || 0,
+                    vmState: '',
+                };
+                document.getElementById('vm-rdp-status').innerHTML =
+                    '<span style="color:var(--danger)">获取失败</span>';
+                document.getElementById('vm-last-activity').innerText = '—';
+            }
+        }
+
+        function startStatePolling() {
+            if (selectedVmId) fetchVmState(selectedVmId);
+            setInterval(() => {
+                if (selectedVmId) fetchVmState(selectedVmId);
+            }, (allConfig.poll_interval || 4) * 1000);
+        }
+
+        // ====== VM Control ======
+        async function controlVM(action) {
+            if (!selectedVmId) return;
+            showToast('⏳ 正在' + (action === 'wake' ? '唤醒' : '挂起') + '...', 'var(--accent)');
+            try {
+                const res = await fetch('/api/vm/' + encodeURIComponent(selectedVmId) + '/' + action, { method: 'POST' });
+                const data = await res.json();
+                const ok = data.status === 'success';
+                showToast((ok ? '✅ ' : '❌ ') + (data.message || (ok ? '操作成功' : '失败')), ok ? 'var(--success)' : 'var(--danger)');
+                fetchVmState(selectedVmId);
+                fetchLogs();
+            } catch (e) {
+                showToast('❌ 操作失败: 网络或后端错误', 'var(--danger)');
+            }
+        }
+        document.getElementById('btn-wake').addEventListener('click', () => controlVM('wake'));
+        document.getElementById('btn-sleep').addEventListener('click', () => controlVM('sleep'));
+
+        // ====== Download Script ======
+        document.getElementById('btn-download').addEventListener('click', function() {
+            if (!selectedVmId) return;
+            const includeSleep = document.getElementById('chk-include-sleep').checked ? '1' : '0';
+            const a = document.createElement('a');
+            a.href = '/api/vm/' + encodeURIComponent(selectedVmId) + '/script?sleep=' + includeSleep;
+            a.download = 'RdpBuddy_' + selectedVmId + '.bat';
+            a.click();
+        });
+
+        // ====== Toast ======
+        function showToast(msg, borderColor) {
+            const el = document.getElementById('toast');
+            document.getElementById('toast-msg').innerText = msg;
+            el.style.borderLeftColor = borderColor || 'var(--success)';
+            el.classList.remove('hidden');
+            // Re-trigger animation
+            el.classList.remove('toast-enter');
+            void el.offsetWidth;
+            el.classList.add('toast-enter');
+            clearTimeout(el._hide);
+            el._hide = setTimeout(() => el.classList.add('hidden'), 3000);
+        }
+
+        // ====== Logs ======
+        function logTypeDisplay(type) {
+            const map = {
+                'wake_rdp': ['wake', 'var(--success)'],
+                'wake_manual': ['wake', 'var(--success)'],
+                'sleep_idle': ['sleep', 'var(--warning)'],
+                'sleep_manual': ['sleep', 'var(--warning)'],
+                'sleep_schedule': ['sleep', 'var(--warning)'],
+                'rdp_connect': ['connect', 'var(--accent-text)'],
+                'rdp_disconnect': ['disconnect', 'var(--warning)'],
+                'rdp_reject': ['reject', 'var(--danger)'],
+                'config_save': ['config', 'var(--text-tertiary)'],
+            };
+            const m = map[type] || ['other', 'var(--text-tertiary)'];
+            return `<span class="text-xs font-semibold" style="color:${m[1]};min-width:60px;">${m[0]}</span>`;
+        }
+
+        async function fetchLogs() {
+            try {
+                const res = await fetch('/api/logs?limit=100');
+                const logs = await res.json();
+                const container = document.getElementById('log-container');
+                if (!logs || logs.length === 0) {
+                    container.innerHTML = '<p class="text-xs text-center py-6" style="color:var(--label-color);" id="log-empty">暂无日志</p>';
+                    return;
+                }
+                container.innerHTML = logs.map(log => {
+                    const time = log.time || '--:--:--';
+                    const vmLabel = log.vm_id && log.vm_id !== '-' ? log.vm_id : '';
+                    return `<div class="log-line">
+                        <span class="log-time">${escHtml(time)}</span>
+                        ${logTypeDisplay(log.type)}
+                        ${vmLabel ? '<span class="text-xs font-mono" style="color:var(--label-color);width:32px;">' + escHtml(vmLabel) + '</span>' : '<span style="width:32px;"></span>'}
+                        <span style="color:var(--text-secondary);">${escHtml(log.message)}</span>
+                    </div>`;
+                }).join('');
+            } catch (e) {
+                // silent
+            }
+        }
+
+        function clearLogs() {
+            document.getElementById('log-container').innerHTML =
+                '<p class="text-xs text-center py-6" style="color:var(--label-color);">暂无日志</p>';
+        }
+
+        function startLogPolling() {
+            fetchLogs();
+            if (logPollTimer) clearInterval(logPollTimer);
+            logPollTimer = setInterval(fetchLogs, 5000);
+        }
+
+        // ====== Settings Modal ======
+        function openSettings() {
+            document.getElementById('settings-modal').classList.remove('hidden');
+            loadSettings();
+        }
+        function closeSettings() {
+            document.getElementById('settings-modal').classList.add('hidden');
+        }
+        function closeSettingsOutside(e) {
+            if (e.target === e.currentTarget) closeSettings();
+        }
+
+        async function loadSettings() {
+            try {
+                const res = await fetch('/api/config');
+                allConfig = await res.json();
+                renderSettings();
+                document.getElementById('test-result').classList.add('hidden');
+            } catch (e) {
+                showToast('❌ 无法加载配置', 'var(--danger)');
+            }
+        }
+
+        function renderSettings() {
+            const c = allConfig;
+            document.getElementById('s-libvirt-uri').value = c.libvirt_uri || '';
+            document.getElementById('s-web-port').value = c.web_port || 9090;
+            document.getElementById('s-web-host').value = c.web_host || '';
+            document.getElementById('s-poll-interval').value = c.poll_interval || 4;
+            // Debug toggle
+            const dt = document.getElementById('s-debug-toggle');
+            if (c.debug) dt.classList.add('on'); else dt.classList.remove('on');
+            document.getElementById('s-web-username').value = c.web_username || '';
+            const pwEl = document.getElementById('s-web-password');
+            const hasPassword = !!(c.web_password);
+            pwEl.value = '';
+            pwEl.placeholder = hasPassword ? '已设置' : '未设置';
+            renderVmList();
+        }
+
+        // ====== VM List Editor ======
+        function renderVmList() {
+            const container = document.getElementById('vm-list');
+            const vms = allConfig.vms || [];
+            const empty = document.getElementById('vm-list-empty');
+            if (vms.length === 0) {
+                container.innerHTML = '';
+                empty.style.display = 'block';
+                return;
+            }
+            empty.style.display = 'none';
+            container.innerHTML = vms.map((vm, idx) => {
+                if (editingVmId === vm.id) return renderVmForm(vm, idx);
+                return `<div class="flex items-center justify-between p-3 rounded-xl" style="background:var(--modal-item);border:1px solid var(--modal-border);">
+                    <div class="flex items-center gap-3">
+                        <span class="text-xs font-mono px-2 py-1 rounded" style="background:var(--accent-soft);color:var(--accent-text);">${escHtml(vm.id)}</span>
+                        <span class="text-sm font-medium" style="color:var(--text-primary);">${escHtml(vm.name)}</span>
+                        <span class="text-xs" style="color:var(--label-color);">${escHtml(vm.ip)}:${vm.vm_port}</span>
+                        <span class="text-xs" style="color:var(--label-color);background:var(--border);padding:1px 6px;border-radius:4px;">${vm.rdp_port}</span>
+                    </div>
+                    <div class="flex gap-2">
+                        <button onclick="editVm('${escHtml(vm.id)}')" class="text-xs btn-soft px-2.5 py-1">编辑</button>
+                        <button onclick="deleteVm('${escHtml(vm.id)}')" class="text-xs btn-danger-soft px-2.5 py-1">删除</button>
+                    </div>
+                </div>`;
+            }).join('');
+        }
+
+        function renderVmForm(vm, idx) {
+            const checks = normalizeFilterChecks(vm);
+            const selSuspend = (mode) => `<option value="suspend" ${vm.suspend_mode === 'suspend' ? 'selected' : ''}>suspend</option>
+                <option value="managedsave" ${vm.suspend_mode === 'managedsave' ? 'selected' : ''}>managedsave</option>`;
+            return `<div class="p-3 rounded-xl" style="border:1px solid var(--accent-soft);background:var(--accent-soft);">
+                <div class="flex items-center justify-between mb-2">
+                    <span class="text-xs font-semibold" style="color:var(--accent-text);">编辑: ${escHtml(vm.id)}</span>
+                    <button onclick="cancelEditVm()" class="text-xs" style="color:var(--label-color);">取消</button>
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <label class="text-xs" style="color:var(--label-color);">ID <span style="font-weight:normal;">(只读)</span></label>
+                        <input value="${escHtml(vm.id)}" data-vm-id="${escHtml(vm.id)}" class="vm-fid input-line text-xs" readonly>
+                    </div>
+                    <div>
+                        <label class="text-xs" style="color:var(--label-color);">libvirt 名称</label>
+                        <input value="${escHtml(vm.name)}" data-vm-id="${escHtml(vm.id)}" class="vm-fname input-line text-xs">
+                    </div>
+                    <div>
+                        <label class="text-xs" style="color:var(--label-color);">IP</label>
+                        <input value="${escHtml(vm.ip)}" data-vm-id="${escHtml(vm.id)}" class="vm-fip input-line text-xs">
+                    </div>
+                    <div>
+                        <label class="text-xs" style="color:var(--label-color);">VM 端口</label>
+                        <input value="${vm.vm_port}" type="number" data-vm-id="${escHtml(vm.id)}" class="vm-fvmport input-line text-xs">
+                    </div>
+                    <div>
+                        <label class="text-xs" style="color:var(--label-color);">代理端口</label>
+                        <input value="${vm.rdp_port}" type="number" data-vm-id="${escHtml(vm.id)}" class="vm-frdpport input-line text-xs">
+                    </div>
+                    <div>
+                        <label class="text-xs" style="color:var(--label-color);">休眠模式</label>
+                        <select data-vm-id="${escHtml(vm.id)}" class="vm-fsuspend input-line text-xs">${selSuspend()}</select>
+                    </div>
+                    <div>
+                        <label class="text-xs" style="color:var(--label-color);">空闲超时 (分)</label>
+                        <input value="${vm.idle_timeout}" type="number" min="0" data-vm-id="${escHtml(vm.id)}" class="vm-fidle input-line text-xs">
+                    </div>
+                    <div class="col-span-2">
+                        <label class="flex items-center gap-1.5 text-xs mb-2" style="color:var(--label-color);cursor:pointer;">
+                            <input type="checkbox" ${vm.rdp_filter !== false ? 'checked' : ''} data-vm-id="${escHtml(vm.id)}"
+                                   class="vm-frdpfilter" style="accent-color:var(--accent);"
+                                   onchange="toggleVmFilterOptions('${escHtml(vm.id)}', this.checked)"> RDP 过滤
+                        </label>
+                        <div id="vm-filter-options-${escHtml(vm.id)}" class="flex flex-wrap gap-4"
+                             style="opacity:${vm.rdp_filter !== false ? '1' : '0.45'};">
+                            <label class="flex items-center gap-1.5 text-xs" style="color:var(--label-color);cursor:pointer;">
+                                <input type="checkbox" ${checks.tpkt ? 'checked' : ''} ${vm.rdp_filter === false ? 'disabled' : ''}
+                                       data-vm-id="${escHtml(vm.id)}" class="vm-frdptpkt" style="accent-color:var(--accent);"> 校验 TPKT
+                            </label>
+                            <label class="flex items-center gap-1.5 text-xs" style="color:var(--label-color);cursor:pointer;">
+                                <input type="checkbox" ${checks.x224 ? 'checked' : ''} ${vm.rdp_filter === false ? 'disabled' : ''}
+                                       data-vm-id="${escHtml(vm.id)}" class="vm-frdpx224" style="accent-color:var(--accent);"> 校验 X.224
+                            </label>
+                            <label class="flex items-center gap-1.5 text-xs" style="color:var(--label-color);cursor:pointer;">
+                                <input type="checkbox" ${checks.negotiation ? 'checked' : ''} ${vm.rdp_filter === false ? 'disabled' : ''}
+                                       data-vm-id="${escHtml(vm.id)}" class="vm-frdpneg" style="accent-color:var(--accent);"> 校验 Negotiation
+                            </label>
+                        </div>
+                    </div>
+                    <div class="flex items-end gap-4 pb-1">
+                        <label class="flex items-center gap-1.5 text-xs" style="color:var(--label-color);cursor:pointer;">
+                            <input type="checkbox" ${vm.auto_wake ? 'checked' : ''} data-vm-id="${escHtml(vm.id)}" class="vm-fautowake" style="accent-color:var(--accent);"> 自动唤醒
+                        </label>
+                    </div>
+                </div>
+            </div>`;
+        }
+
+        function toggleVmFilterOptions(vmId, enabled) {
+            const wrap = document.getElementById('vm-filter-options-' + vmId);
+            if (wrap) wrap.style.opacity = enabled ? '1' : '0.45';
+            document.querySelectorAll('[data-vm-id="' + vmId + '"].vm-frdptpkt, [data-vm-id="' + vmId + '"].vm-frdpx224, [data-vm-id="' + vmId + '"].vm-frdpneg')
+                .forEach(el => { el.disabled = !enabled; });
+        }
+
+        // ====== VM CRUD ======
+        function addVm() {
+            const vms = allConfig.vms || [];
+            const n = vms.length + 1;
+            const newVm = {
+                id: 'vm' + n, name: 'vm-' + n, ip: '192.168.123.xxx',
+                vm_port: 3389, rdp_port: 33890 + vms.length,
+                suspend_mode: 'suspend', auto_wake: true, rdp_filter: true,
+                rdp_filter_checks: { tpkt: true, x224: true, negotiation: false },
+                idle_timeout: 0,
+            };
+            vms.push(newVm);
+            editingVmId = newVm.id;
+            if (!selectedVmId) selectedVmId = newVm.id;
+            renderSettings();
+            renderVmTabs();
+        }
+
+        function editVm(id) {
+            editingVmId = id;
+            renderSettings();
+        }
+
+        function cancelEditVm() {
+            editingVmId = null;
+            renderSettings();
+        }
+
+        function deleteVm(id) {
+            if (!confirm('确定删除 VM "' + id + '" 吗？')) return;
+            allConfig.vms = (allConfig.vms || []).filter(v => v.id !== id);
+            if (selectedVmId === id) {
+                selectedVmId = (allConfig.vms.length > 0) ? allConfig.vms[0].id : null;
+            }
+            editingVmId = null;
+            renderSettings();
+            if (selectedVmId) {
+                selectVm(selectedVmId);
+            } else {
+                toggleVmPanels();
+                renderVmTabs();
+                document.getElementById('vm-name').innerText = '—';
+                document.getElementById('btn-wake').disabled = true;
+                document.getElementById('btn-sleep').disabled = true;
+                document.getElementById('btn-download').disabled = true;
+            }
+        }
+
+        function applyVmFormData() {
+            const vms = allConfig.vms || [];
+            const inputs = document.querySelectorAll('[data-vm-id]');
+            const groups = {};
+            vms.forEach(v => groups[v.id] = v);
+            inputs.forEach(el => {
+                const vid = el.getAttribute('data-vm-id');
+                if (!groups[vid]) return;
+                if (el.classList.contains('vm-fname')) groups[vid].name = el.value.trim();
+                else if (el.classList.contains('vm-fip')) groups[vid].ip = el.value.trim();
+                else if (el.classList.contains('vm-fvmport')) groups[vid].vm_port = parseInt(el.value) || 3389;
+                else if (el.classList.contains('vm-frdpport')) groups[vid].rdp_port = parseInt(el.value) || 33890;
+                else if (el.classList.contains('vm-fsuspend')) groups[vid].suspend_mode = el.value;
+                else if (el.classList.contains('vm-fidle')) groups[vid].idle_timeout = parseInt(el.value) || 0;
+                else if (el.classList.contains('vm-fautowake')) groups[vid].auto_wake = el.checked;
+                else if (el.classList.contains('vm-frdpfilter')) groups[vid].rdp_filter = el.checked;
+                else if (el.classList.contains('vm-frdptpkt')) {
+                    groups[vid].rdp_filter_checks = groups[vid].rdp_filter_checks || {};
+                    groups[vid].rdp_filter_checks.tpkt = el.checked;
+                } else if (el.classList.contains('vm-frdpx224')) {
+                    groups[vid].rdp_filter_checks = groups[vid].rdp_filter_checks || {};
+                    groups[vid].rdp_filter_checks.x224 = el.checked;
+                } else if (el.classList.contains('vm-frdpneg')) {
+                    groups[vid].rdp_filter_checks = groups[vid].rdp_filter_checks || {};
+                    groups[vid].rdp_filter_checks.negotiation = el.checked;
+                }
+            });
+            allConfig.vms = vms.map(vm => Object.assign({}, groups[vm.id] || vm));
+        }
+
+        // ====== Save Config ======
+        async function saveConfig() {
+            applyVmFormData();
+            const payload = {
+                libvirt_uri: document.getElementById('s-libvirt-uri').value.trim(),
+                web_port: parseInt(document.getElementById('s-web-port').value) || 9090,
+                web_host: document.getElementById('s-web-host').value.trim(),
+                poll_interval: parseInt(document.getElementById('s-poll-interval').value) || 4,
+                debug: document.getElementById('s-debug-toggle').classList.contains('on'),
+                web_username: document.getElementById('s-web-username').value.trim(),
+                vms: allConfig.vms,
+            };
+            const pw = document.getElementById('s-web-password').value;
+            const hadPassword = !!(allConfig.web_password);
+            if (pw) {
+                payload.web_password = pw;
+            } else if (hadPassword) {
+                // Empty field + previously had password = keep existing password
+                payload.web_password = '********';
+            }
+            // If no pw entered and no pw existed, don't send the key (server preserves empty)
+            try {
+                const res = await fetch('/api/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                const data = await res.json();
+                if (data.status === 'success') {
+                    allConfig = data.config;
+                    editingVmId = null;
+                    closeSettings();
+                    // selectVm() handles button enabling, display update, and state fetch
+                    if (allConfig.vms && allConfig.vms.length > 0) {
+                        selectedVmId = allConfig.vms[0].id;
+                        selectVm(selectedVmId);
+                    } else {
+                        selectedVmId = null;
+                        toggleVmPanels();
+                        renderVmTabs();
+                    }
+                    showToast('✅ 配置已保存 (' + (allConfig.vms || []).length + ' 台 VM)', 'var(--success)');
+                    fetchLogs();
+                } else {
+                    showToast('❌ ' + (data.message || '保存失败'), 'var(--danger)');
+                }
+            } catch (e) {
+                showToast('❌ 保存失败: ' + e.message, 'var(--danger)');
+            }
+        }
+
+        // ====== Reset Config ======
+        async function resetConfig() {
+            if (!confirm('确定恢复出厂设置？当前配置将丢失。')) return;
+            try {
+                const res = await fetch('/api/config/reset', { method: 'POST' });
+                const data = await res.json();
+                allConfig = data.config;
+                selectedVmId = allConfig.vms.length > 0 ? allConfig.vms[0].id : null;
+                editingVmId = null;
+                closeSettings();
+                if (selectedVmId) {
+                    selectVm(selectedVmId);
+                } else {
+                    toggleVmPanels();
+                    renderVmTabs();
+                }
+                showToast('✅ 已恢复默认配置', 'var(--success)');
+                fetchLogs();
+            } catch (e) {
+                showToast('❌ 重置失败', 'var(--danger)');
+            }
+        }
+
+        // ====== Test Virsh ======
+        async function testVirsh() {
+            const btn = document.getElementById('test-virsh-btn');
+            btn.disabled = true;
+            btn.innerHTML = '⏳ 测试中...';
+            const result = document.getElementById('test-result');
+            result.classList.remove('hidden');
+            result.innerText = '正在测试...';
+            try {
+                const testUri = document.getElementById('s-libvirt-uri').value.trim() || 'qemu:///system';
+                const testVms = (allConfig.vms || []).map(v => ({ name: v.name }));
+                const res = await fetch('/api/config/test-virsh', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ libvirt_uri: testUri, vms: testVms }),
+                });
+                const data = await res.json();
+                result.innerText = data.message || (data.status === 'success' ? '连接成功' : '失败');
+                result.style.color = data.status === 'success' ? 'var(--success)' : 'var(--danger)';
+            } catch (e) {
+                result.innerText = '请求失败: ' + e.message;
+                result.style.color = 'var(--danger)';
+            }
+            btn.disabled = false;
+            btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg> 测试连接';
+        }
+
+        // ====== Init ======
+        function initPage() {
+            if (!allConfig.vms || allConfig.vms.length === 0) {
+                toggleVmPanels();
+                renderVmTabs();
+                document.getElementById('btn-wake').disabled = true;
+                document.getElementById('btn-sleep').disabled = true;
+                document.getElementById('btn-download').disabled = true;
+                return;
+            }
+            // selectVm() handles button enabling, display update, and state fetch
+            selectVm(allConfig.vms[0].id);
+            startStatePolling();
+            startLogPolling();
+            startSessionTicker();
+        }
+
+        initPage();
+    </script>
+</body>
+</html>
