@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Flask 应用入口：路由注册 + 启动编排"""
+import socket
 import threading
 import time
 from functools import wraps
@@ -7,7 +8,9 @@ from flask import Flask, jsonify, render_template, request
 
 import config
 import logs
-from virsh import virsh_cmd, wake_vm, sleep_vm, get_vm_state
+import security
+from virsh import (virsh_cmd, wake_vm, sleep_vm, get_vm_state,
+                   list_domain_details)
 from proxy import (mark_activity, start_all_listeners, sync_listeners,
                    idle_monitor_loop, has_active_connection,
                    get_active_connection_count, get_last_activity,
@@ -15,6 +18,48 @@ from proxy import (mark_activity, start_all_listeners, sync_listeners,
 
 # ================= Flask 应用 =================
 app = Flask(__name__)
+
+
+def _detect_host_ip():
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+        sock.close()
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
+def resolve_web_host(cfg, req=None):
+    configured = (cfg.get("web_host") or "").strip().rstrip("/")
+    if configured:
+        return configured
+    detected_ip = _detect_host_ip()
+    port = ""
+    if req and getattr(req, "host", ""):
+        host = req.host
+        if host.count(":") == 1:
+            maybe_port = host.rsplit(":", 1)[1]
+            if maybe_port.isdigit():
+                port = maybe_port
+    if not port and cfg.get("web_port"):
+        port = str(cfg["web_port"])
+    return f"{detected_ip}:{port}" if port else detected_ip
+
+
+def runtime_config(cfg, req=None):
+    data = config.sanitize_config(cfg)
+    data["resolved_web_host"] = resolve_web_host(cfg, req)
+    return data
 
 
 # ================= Web 基础鉴权 =================
@@ -44,7 +89,7 @@ def requires_auth(f):
 @requires_auth
 def index():
     cfg = config.get_config()
-    return render_template("index.html", config=cfg)
+    return render_template("index.html", config=runtime_config(cfg, request))
 
 
 # --- VM 状态控制 ---
@@ -100,6 +145,31 @@ def api_logs():
     return jsonify(logs.get_logs(limit))
 
 
+@app.route("/api/security/runtime", methods=["GET"])
+@requires_auth
+def api_security_runtime():
+    return jsonify(security.get_runtime_snapshot())
+
+
+@app.route("/api/security/ip-action", methods=["POST"])
+@requires_auth
+def api_security_ip_action():
+    data = request.get_json(force=True, silent=True) or {}
+    action = (data.get("action") or "").strip()
+    ip = (data.get("ip") or "").strip()
+    if action == "clear_all":
+        security.clear_all_states()
+        logs.add_log("security_clear", "-", "已清空全部安全运行状态")
+        return jsonify({"status": "success"})
+    if not ip:
+        return jsonify({"status": "error", "message": "缺少 IP"}), 400
+    if action == "clear":
+        security.clear_ip_state(ip)
+        logs.add_log("security_clear", "-", f"已清除 IP {ip} 的安全状态")
+        return jsonify({"status": "success"})
+    return jsonify({"status": "error", "message": "未知操作"}), 400
+
+
 # --- 兼容旧版 /sleep（Windows 计划任务） ---
 
 @app.route("/sleep", methods=["GET", "POST"])
@@ -127,7 +197,7 @@ def endpoint_sleep():
 @app.route("/api/config", methods=["GET"])
 @requires_auth
 def api_get_config():
-    return jsonify(config.sanitize_config(config.get_config()))
+    return jsonify(runtime_config(config.get_config(), request))
 
 
 @app.route("/api/config", methods=["POST"])
@@ -141,7 +211,7 @@ def api_set_config():
         sync_listeners()
         vm_count = len(new_cfg.get("vms", []))
         logs.add_log("config_save", "-", f"配置已保存 ({vm_count} 台 VM)")
-        return jsonify({"status": "success", "config": config.sanitize_config(new_cfg)})
+        return jsonify({"status": "success", "config": runtime_config(new_cfg, request)})
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 400
 
@@ -151,7 +221,7 @@ def api_set_config():
 def api_reset_config():
     new_cfg = config.reset_config()
     return jsonify({"status": "success",
-                    "config": config.sanitize_config(new_cfg)})
+                    "config": runtime_config(new_cfg, request)})
 
 
 @app.route("/api/config/test-virsh", methods=["POST"])
@@ -190,18 +260,11 @@ def api_list_domains():
     data = request.get_json(force=True, silent=True) or {}
     test_uri = data.get("libvirt_uri", config.get_config()["libvirt_uri"])
     try:
-        import subprocess
-        out = subprocess.check_output(
-            ["virsh", "-c", test_uri, "list", "--all", "--name"],
-            stderr=subprocess.STDOUT, timeout=10
-        ).decode().splitlines()
-        domains = [line.strip() for line in out if line.strip()]
-        return jsonify({"status": "success", "domains": domains})
-    except subprocess.CalledProcessError as e:
-        out = e.output.decode().strip() if e.output else str(e)
-        return jsonify({"status": "error", "message": out, "domains": []})
+        details = list_domain_details(test_uri)
+        domains = [item.get("name", "") for item in details if item.get("name")]
+        return jsonify({"status": "success", "domains": domains, "details": details})
     except Exception as e:
-        return jsonify({"status": "error", "message": str(e), "domains": []})
+        return jsonify({"status": "error", "message": str(e), "domains": [], "details": []})
 
 
 # ================= RDP Buddy 客户端脚本生成 =================
@@ -209,7 +272,7 @@ def api_list_domains():
 def _gen_bat(vm, include_sleep=True):
     """生成 Windows 客户端一键配置脚本 (.bat) — 全英文确保编码安全"""
     cfg = config.get_config()
-    host = (cfg.get("web_host") or request.host).rstrip("/")
+    host = resolve_web_host(cfg, request).rstrip("/")
     vm_id = vm["id"]
 
     def _ex(line):

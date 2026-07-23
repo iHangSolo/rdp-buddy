@@ -1,11 +1,35 @@
 # -*- coding: utf-8 -*-
 """配置系统：加载/保存/迁移/校验"""
+import copy
 import os
 import json
 import re
 import threading
 
 CONFIG_PATH = os.getenv("CONFIG_PATH", "/app/data/config.json")
+
+DEFAULT_SECURITY = {
+    "enabled": True,
+    "scores": {
+        "short_disconnect_no_basic": {"enabled": True, "max_seconds": 3, "delta": 1},
+        "basic_disconnect": {"enabled": True, "max_seconds": 10, "delta": 3},
+        "wake_disconnect": {"enabled": True, "max_seconds": 20, "delta": 4},
+        "repeat_attempt": {"enabled": True, "window_minutes": 10, "delta": 2},
+        "stable_session": {"enabled": True, "min_seconds": 120, "delta": -10},
+        "decay": {"enabled": True, "interval_minutes": 10, "delta": -1},
+    },
+    "thresholds": {
+        "wake_block": 8,
+        "temp_ban": 14,
+        "long_ban": 20,
+    },
+    "durations": {
+        "wake_block_minutes": 30,
+        "temp_ban_minutes": 30,
+        "long_ban_minutes": 360,
+    },
+    "whitelist": [],
+}
 
 DEFAULT_CONFIG = {
     "vms": [
@@ -33,7 +57,8 @@ DEFAULT_CONFIG = {
     "web_password": "",
     "poll_interval": 4,
     "debug": False,
-    "config_version": 2,
+    "security": DEFAULT_SECURITY,
+    "config_version": 3,
 }
 
 VM_FIELDS = {"id", "name", "ip", "vm_port", "rdp_port",
@@ -58,7 +83,8 @@ def load_config():
                 loaded = json.load(f)
             if "vms" not in loaded:
                 loaded = _migrate_v1(loaded)
-            _cfg = {**DEFAULT_CONFIG, **loaded}
+            _cfg = copy.deepcopy(DEFAULT_CONFIG)
+            _cfg.update(loaded)
             dv = DEFAULT_CONFIG["vms"][0]
             _cfg["vms"] = [{**dv, **vm} for vm in _cfg.get("vms", [])]
             seen = {}
@@ -69,13 +95,14 @@ def load_config():
                 )
                 seen[vm["id"]] = vm
             _cfg["vms"] = list(seen.values())
+            _cfg["security"] = _normalize_security_config(loaded.get("security"))
             save_config()
         else:
-            _cfg = dict(DEFAULT_CONFIG)
+            _cfg = copy.deepcopy(DEFAULT_CONFIG)
             save_config()
     except Exception as e:
         print(f"[Config] 加载失败: {e}，使用默认配置")
-        _cfg = dict(DEFAULT_CONFIG)
+        _cfg = copy.deepcopy(DEFAULT_CONFIG)
 
     _apply_env_overrides()
 
@@ -119,6 +146,9 @@ def update_config(payload):
         for k in ("libvirt_uri", "web_host", "web_username", "web_port", "poll_interval", "debug"):
             if k in payload:
                 _cfg[k] = _coerce(DEFAULT_CONFIG[k], payload[k])
+
+        if "security" in payload:
+            _cfg["security"] = _normalize_security_config(payload["security"])
 
         if "web_password" in payload:
             if payload["web_password"] == "********":
@@ -171,7 +201,7 @@ def reset_config():
     global _cfg
     with _cfg_lock:
         _cfg.clear()
-        _cfg.update(dict(DEFAULT_CONFIG))
+        _cfg.update(copy.deepcopy(DEFAULT_CONFIG))
         save_config()
     return get_config()
 
@@ -212,6 +242,58 @@ def _normalize_rdp_filter_checks(val):
     }
 
 
+def _normalize_security_config(val):
+    default = DEFAULT_SECURITY
+    if not isinstance(val, dict):
+        val = {}
+    scores = val.get("scores", {}) if isinstance(val.get("scores"), dict) else {}
+    thresholds = val.get("thresholds", {}) if isinstance(val.get("thresholds"), dict) else {}
+    durations = val.get("durations", {}) if isinstance(val.get("durations"), dict) else {}
+    whitelist = val.get("whitelist", [])
+    if not isinstance(whitelist, list):
+        whitelist = []
+
+    def _score_rule(name, int_fields):
+        raw = scores.get(name, {}) if isinstance(scores.get(name), dict) else {}
+        base = default["scores"][name]
+        clean = {"enabled": _coerce(True, raw.get("enabled", base["enabled"]))}
+        for field in int_fields:
+            clean[field] = _coerce(base[field], raw.get(field, base[field]))
+        return clean
+
+    cleaned_whitelist = []
+    seen = set()
+    for item in whitelist:
+        text = str(item).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        cleaned_whitelist.append(text)
+
+    return {
+        "enabled": _coerce(True, val.get("enabled", default["enabled"])),
+        "scores": {
+            "short_disconnect_no_basic": _score_rule("short_disconnect_no_basic", ("max_seconds", "delta")),
+            "basic_disconnect": _score_rule("basic_disconnect", ("max_seconds", "delta")),
+            "wake_disconnect": _score_rule("wake_disconnect", ("max_seconds", "delta")),
+            "repeat_attempt": _score_rule("repeat_attempt", ("window_minutes", "delta")),
+            "stable_session": _score_rule("stable_session", ("min_seconds", "delta")),
+            "decay": _score_rule("decay", ("interval_minutes", "delta")),
+        },
+        "thresholds": {
+            "wake_block": _coerce(default["thresholds"]["wake_block"], thresholds.get("wake_block", default["thresholds"]["wake_block"])),
+            "temp_ban": _coerce(default["thresholds"]["temp_ban"], thresholds.get("temp_ban", default["thresholds"]["temp_ban"])),
+            "long_ban": _coerce(default["thresholds"]["long_ban"], thresholds.get("long_ban", default["thresholds"]["long_ban"])),
+        },
+        "durations": {
+            "wake_block_minutes": _coerce(default["durations"]["wake_block_minutes"], durations.get("wake_block_minutes", default["durations"]["wake_block_minutes"])),
+            "temp_ban_minutes": _coerce(default["durations"]["temp_ban_minutes"], durations.get("temp_ban_minutes", default["durations"]["temp_ban_minutes"])),
+            "long_ban_minutes": _coerce(default["durations"]["long_ban_minutes"], durations.get("long_ban_minutes", default["durations"]["long_ban_minutes"])),
+        },
+        "whitelist": cleaned_whitelist,
+    }
+
+
 def _slugify(s):
     s = re.sub(r"[^a-zA-Z0-9-]", "-", s)
     s = re.sub(r"-+", "-", s).strip("-")
@@ -239,7 +321,8 @@ def _migrate_v1(old):
         "web_password": old.get("web_password", ""),
         "poll_interval": old.get("poll_interval", 4),
         "debug": old.get("debug", False),
-        "config_version": 2,
+        "security": _normalize_security_config(old.get("security")),
+        "config_version": 3,
     }
 
 

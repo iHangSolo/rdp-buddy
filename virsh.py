@@ -1,23 +1,210 @@
 # -*- coding: utf-8 -*-
 """VM 控制：virsh 命令封装"""
+import re
 import subprocess
 import time
+import xml.etree.ElementTree as ET
 from config import get_config
 
 
-def virsh_cmd(uri, cmd):
-    parts = cmd.split()
-    args = ["virsh", "-c", uri] + parts
+def _virsh_exec(uri, parts, timeout=10):
+    if isinstance(parts, str):
+        parts = parts.split()
+    args = ["virsh", "-c", uri] + list(parts)
     cfg = get_config()
     if cfg.get("debug"):
         print(f"[Virsh] {' '.join(args)}")
+    out = subprocess.check_output(args, stderr=subprocess.STDOUT, timeout=timeout)
+    return out.decode(errors="ignore").strip()
+
+
+def virsh_cmd(uri, cmd):
     try:
-        return subprocess.check_output(args,
-                                       stderr=subprocess.STDOUT).decode().strip()
+        return _virsh_exec(uri, cmd)
     except subprocess.CalledProcessError as e:
-        return f"Error: {e.output.decode().strip() if e.output else str(e)}"
+        return f"Error: {e.output.decode(errors='ignore').strip() if e.output else str(e)}"
     except Exception as e:
         return f"Error: {str(e)}"
+
+
+def _parse_dominfo(text):
+    info = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        info[key.strip().lower()] = value.strip()
+    return info
+
+
+def _parse_kib_to_mib(text):
+    match = re.search(r"(\d+)", text or "")
+    if not match:
+        return None
+    return int(int(match.group(1)) / 1024)
+
+
+def _parse_dumpxml(text):
+    details = {
+        "uuid": "",
+        "mac_addresses": [],
+        "networks": [],
+        "disks": [],
+    }
+    root = ET.fromstring(text)
+    details["uuid"] = (root.findtext("./uuid") or "").strip()
+
+    for iface in root.findall("./devices/interface"):
+        mac = (iface.find("mac").get("address", "") if iface.find("mac") is not None else "").strip()
+        model = (iface.find("model").get("type", "") if iface.find("model") is not None else "").strip()
+        source_el = iface.find("source")
+        source_name = ""
+        if source_el is not None:
+            for key in ("bridge", "network", "dev"):
+                if source_el.get(key):
+                    source_name = source_el.get(key).strip()
+                    break
+        if mac:
+            details["mac_addresses"].append(mac)
+        if source_name:
+            details["networks"].append({
+                "source": source_name,
+                "model": model,
+                "mac": mac,
+            })
+
+    for disk in root.findall("./devices/disk"):
+        if disk.get("device") != "disk":
+            continue
+        source_el = disk.find("source")
+        target_el = disk.find("target")
+        source_name = ""
+        if source_el is not None:
+            for key in ("file", "dev", "name", "volume", "protocol"):
+                if source_el.get(key):
+                    source_name = source_el.get(key).strip()
+                    break
+        details["disks"].append({
+            "target": (target_el.get("dev", "") if target_el is not None else "").strip(),
+            "bus": (target_el.get("bus", "") if target_el is not None else "").strip(),
+            "source": source_name,
+        })
+
+    details["mac_addresses"] = list(dict.fromkeys(details["mac_addresses"]))
+    return details
+
+
+def _parse_domifaddr(text, source):
+    rows = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("Name") or set(line) == {"-"}:
+            continue
+        parts = re.split(r"\s{2,}", line)
+        if len(parts) < 4:
+            continue
+        address = parts[3].strip()
+        ip = address.split("/", 1)[0].strip()
+        if not ip or ip == "-":
+            continue
+        rows.append({
+            "interface": parts[0].strip(),
+            "mac": "" if parts[1].strip() == "-" else parts[1].strip(),
+            "protocol": parts[2].strip().lower(),
+            "address": ip,
+            "cidr": address,
+            "source": source,
+        })
+    return rows
+
+
+def _collect_domain_addresses(uri, name):
+    addresses = []
+    seen = set()
+    for source in ("agent", "lease", "arp"):
+        try:
+            out = _virsh_exec(uri, ["domifaddr", name, "--source", source, "--full"], timeout=6)
+        except Exception:
+            continue
+        for row in _parse_domifaddr(out, source):
+            key = (row["protocol"], row["address"])
+            if key in seen:
+                continue
+            seen.add(key)
+            addresses.append(row)
+    return addresses
+
+
+def _pick_primary_ip(addresses):
+    for row in addresses:
+        ip = row["address"]
+        if row["protocol"] == "ipv4" and not ip.startswith("127."):
+            return ip
+    for row in addresses:
+        ip = row["address"].lower()
+        if row["protocol"] == "ipv6" and not ip.startswith("fe80:") and ip != "::1":
+            return row["address"]
+    return ""
+
+
+def list_domain_names(uri):
+    out = _virsh_exec(uri, ["list", "--all", "--name"], timeout=10)
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def get_domain_details(uri, name):
+    detail = {
+        "name": name,
+        "uuid": "",
+        "state": "unknown",
+        "autostart": "",
+        "vcpus": None,
+        "memory_mib": None,
+        "max_memory_mib": None,
+        "mac_addresses": [],
+        "networks": [],
+        "ips": [],
+        "addresses": [],
+        "primary_ip": "",
+        "disks": [],
+        "error": "",
+    }
+
+    try:
+        dominfo = _parse_dominfo(_virsh_exec(uri, ["dominfo", name], timeout=8))
+        detail["state"] = dominfo.get("state", detail["state"])
+        detail["autostart"] = dominfo.get("autostart", "")
+        if dominfo.get("cpu(s)"):
+            try:
+                detail["vcpus"] = int(dominfo["cpu(s)"])
+            except ValueError:
+                pass
+        detail["memory_mib"] = _parse_kib_to_mib(dominfo.get("used memory", ""))
+        detail["max_memory_mib"] = _parse_kib_to_mib(dominfo.get("max memory", ""))
+    except Exception as e:
+        detail["error"] = str(e)
+
+    try:
+        xml_details = _parse_dumpxml(_virsh_exec(uri, ["dumpxml", name], timeout=8))
+        detail.update({
+            "uuid": xml_details["uuid"] or detail["uuid"],
+            "mac_addresses": xml_details["mac_addresses"],
+            "networks": xml_details["networks"],
+            "disks": xml_details["disks"],
+        })
+    except Exception as e:
+        if not detail["error"]:
+            detail["error"] = str(e)
+
+    addresses = _collect_domain_addresses(uri, name)
+    detail["addresses"] = addresses
+    detail["ips"] = [row["address"] for row in addresses]
+    detail["primary_ip"] = _pick_primary_ip(addresses)
+    return detail
+
+
+def list_domain_details(uri):
+    return [get_domain_details(uri, name) for name in list_domain_names(uri)]
 
 
 def get_vm_state(vm):
