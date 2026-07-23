@@ -184,6 +184,26 @@ def api_test_virsh():
         return jsonify({"status": "error", "message": str(e)})
 
 
+@app.route("/api/config/list-domains", methods=["POST"])
+@requires_auth
+def api_list_domains():
+    data = request.get_json(force=True, silent=True) or {}
+    test_uri = data.get("libvirt_uri", config.get_config()["libvirt_uri"])
+    try:
+        import subprocess
+        out = subprocess.check_output(
+            ["virsh", "-c", test_uri, "list", "--all", "--name"],
+            stderr=subprocess.STDOUT, timeout=10
+        ).decode().splitlines()
+        domains = [line.strip() for line in out if line.strip()]
+        return jsonify({"status": "success", "domains": domains})
+    except subprocess.CalledProcessError as e:
+        out = e.output.decode().strip() if e.output else str(e)
+        return jsonify({"status": "error", "message": out, "domains": []})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e), "domains": []})
+
+
 # ================= RDP Buddy 客户端脚本生成 =================
 
 def _gen_bat(vm, include_sleep=True):

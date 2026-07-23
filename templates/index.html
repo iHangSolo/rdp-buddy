@@ -399,8 +399,12 @@
                     <h3 class="text-sm font-semibold mb-4" style="color:var(--text-primary);">全局设置</h3>
                     <div class="grid grid-cols-2 gap-4">
                         <div class="col-span-2">
-                            <label class="text-xs font-medium" style="color:var(--label-color);display:block;margin-bottom:5px;">libvirt URI</label>
+                            <div class="flex items-center justify-between mb-1.5">
+                                <label class="text-xs font-medium" style="color:var(--label-color);display:block;">libvirt URI</label>
+                                <button type="button" onclick="fetchLibvirtDomains(true)" class="text-xs btn-ghost px-2.5 py-1" id="fetch-domains-btn">读取虚机</button>
+                            </div>
                             <input id="s-libvirt-uri" class="input-line" value="qemu:///system">
+                            <p id="libvirt-domains-hint" class="text-xs mt-2" style="color:var(--text-tertiary);">将自动读取可用虚拟机名称</p>
                         </div>
                         <div>
                             <label class="text-xs font-medium" style="color:var(--label-color);display:block;margin-bottom:5px;">Web 端口 <span style="font-weight:normal;color:var(--text-tertiary);">(改需重启)</span></label>
@@ -470,6 +474,7 @@
     <script>
         // ====== Initial config from server ======
         let allConfig = {{ config | tojson | safe }};
+        let libvirtDomains = [];
         let selectedVmId = null;
         let editingVmId = null;
         let vmFormCounter = 0;
@@ -831,6 +836,7 @@
                 const res = await fetch('/api/config');
                 allConfig = await res.json();
                 renderSettings();
+                fetchLibvirtDomains(false);
                 document.getElementById('test-result').classList.add('hidden');
             } catch (e) {
                 showToast('❌ 无法加载配置', 'var(--danger)');
@@ -852,6 +858,62 @@
             pwEl.value = '';
             pwEl.placeholder = hasPassword ? '已设置' : '未设置';
             renderVmList();
+            renderLibvirtDomainOptions();
+        }
+
+        function renderLibvirtDomainOptions() {
+            let list = document.getElementById('libvirt-domain-options');
+            if (!list) {
+                list = document.createElement('datalist');
+                list.id = 'libvirt-domain-options';
+                document.body.appendChild(list);
+            }
+            list.innerHTML = (libvirtDomains || []).map(name =>
+                `<option value="${escHtml(name)}"></option>`
+            ).join('');
+        }
+
+        async function fetchLibvirtDomains(showToastOnSuccess) {
+            const btn = document.getElementById('fetch-domains-btn');
+            const hint = document.getElementById('libvirt-domains-hint');
+            const libvirtUri = (document.getElementById('s-libvirt-uri')?.value || '').trim() || 'qemu:///system';
+            if (btn) btn.disabled = true;
+            if (hint) hint.innerText = '正在读取 libvirt 虚拟机列表...';
+            try {
+                const res = await fetch('/api/config/list-domains', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ libvirt_uri: libvirtUri }),
+                });
+                const data = await res.json();
+                if (data.status === 'success') {
+                    libvirtDomains = data.domains || [];
+                    renderLibvirtDomainOptions();
+                    if (hint) {
+                        hint.innerText = libvirtDomains.length > 0
+                            ? '已读取 ' + libvirtDomains.length + ' 台虚拟机，可直接在“libvirt 名称”中选择'
+                            : '当前 libvirt 连接下未发现虚拟机';
+                    }
+                    if (showToastOnSuccess) {
+                        showToast('✅ 已读取 ' + libvirtDomains.length + ' 台虚拟机', 'var(--success)');
+                    }
+                } else {
+                    libvirtDomains = [];
+                    renderLibvirtDomainOptions();
+                    if (hint) hint.innerText = '读取失败：' + (data.message || '无法获取虚拟机列表');
+                    if (showToastOnSuccess) {
+                        showToast('❌ ' + (data.message || '无法获取虚拟机列表'), 'var(--danger)');
+                    }
+                }
+            } catch (e) {
+                libvirtDomains = [];
+                renderLibvirtDomainOptions();
+                if (hint) hint.innerText = '读取失败：' + e.message;
+                if (showToastOnSuccess) {
+                    showToast('❌ 读取失败: ' + e.message, 'var(--danger)');
+                }
+            }
+            if (btn) btn.disabled = false;
         }
 
         // ====== VM List Editor ======
@@ -898,7 +960,8 @@
                     </div>
                     <div>
                         <label class="text-xs" style="color:var(--label-color);">libvirt 名称</label>
-                        <input value="${escHtml(vm.name)}" data-vm-id="${escHtml(vm.id)}" class="vm-fname input-line text-xs">
+                        <input value="${escHtml(vm.name)}" data-vm-id="${escHtml(vm.id)}" list="libvirt-domain-options"
+                               class="vm-fname input-line text-xs" placeholder="从 libvirt 自动读取候选">
                     </div>
                     <div>
                         <label class="text-xs" style="color:var(--label-color);">IP</label>

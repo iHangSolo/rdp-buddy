@@ -86,6 +86,8 @@ def _validate_tpkt(data):
         return False, f"TPKT length={total_len}"
     if total_len > 65535:
         return False, f"TPKT length={total_len}"
+    if len(data) < total_len:
+        return False, f"TPKT 未收全 {len(data)}/{total_len}"
     return True, ""
 
 
@@ -96,6 +98,8 @@ def _validate_x224_cr(data):
     tpdu_type = data[5]
     if li < 6:
         return False, f"X.224 LI={li}"
+    if len(data) < 5 + li:
+        return False, f"X.224 未收全 {len(data)}/{5 + li}"
     if tpdu_type != 0xE0:
         return False, f"X.224 type={tpdu_type:02x}"
     return True, ""
@@ -104,9 +108,26 @@ def _validate_x224_cr(data):
 def _validate_rdp_negotiation_request(data):
     if len(data) < 19:
         return False, "RDP Negotiation 长度不足"
-    req_type = data[11]
-    flags = data[12]
-    req_len = int.from_bytes(data[13:15], "little")
+    total_len = int.from_bytes(data[2:4], "big")
+    packet = data[:total_len]
+    if len(packet) < 11:
+        return False, "RDP Negotiation 长度不足"
+
+    li = packet[4]
+    x224_end = 5 + li
+    if len(packet) < x224_end:
+        return False, f"RDP Negotiation 未收全 {len(packet)}/{x224_end}"
+
+    # Connection Request 固定头为 6 字节，其后的用户数据通常是
+    # 可选 Cookie + 末尾 8 字节的 RDP Negotiation Request。
+    user_data = packet[11:x224_end]
+    if len(user_data) < 8:
+        return False, "RDP Negotiation 缺失"
+
+    tail = user_data[-8:]
+    req_type = tail[0]
+    flags = tail[1]
+    req_len = int.from_bytes(tail[2:4], "little")
     if req_type != 0x01:
         return False, f"Negotiation type={req_type:02x}"
     if req_len != 8:
