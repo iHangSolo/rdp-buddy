@@ -1,0 +1,56 @@
+name: Build & Push Docker Image
+
+# 触发条件：push 到 main、打 v* 开头的 tag、手动触发
+on:
+  push:
+    branches: [main]
+    tags: ['v*', 'v*.*.*']
+  workflow_dispatch:        # 允许在 GitHub 页面手动跑
+
+# 同一分支/标签的新构建会取消旧构建，省 CI 额度
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU            # 多架构构建前置
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # 用 token 登录 Docker Hub，不存任何密码
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # 生成镜像标签：
+      #   - push 到 main  -> yuhang1/rdp-buddy:latest
+      #   - 打 tag v1.2.3 -> yuhang1/rdp-buddy:1.2.3 + :latest
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: yuhang1/rdp-buddy
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}}
+
+      - name: Build & Push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false

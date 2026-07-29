@@ -1,0 +1,22 @@
+# 版本控制与构建缓存
+.git
+.gitignore
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+
+# 打包与文档（运行时不需要）
+rdp-buddy.zip
+docs/
+*.md
+LICENSE
+
+# 运行时数据与配置（用 volume/env 注入，绝不打进镜像）
+*.log
+.tmp-*
+config.json
+*.jsonl
+data/

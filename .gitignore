@@ -6,3 +6,7 @@ __pycache__/
 .mypy_cache/
 *.log
 .tmp-*
+
+# 打包文件不入库
+rdp-buddy.zip
+*.zip
