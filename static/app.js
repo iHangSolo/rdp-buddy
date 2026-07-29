@@ -1,25 +1,35 @@
 (function () {
     const PAGE_META = {
-        overview: {
-            title: "概览",
-            subtitle: "查看当前虚拟机状态、会话活动和安全摘要。",
-        },
-        vms: {
-            title: "虚拟机",
-            subtitle: "维护 libvirt 名称、端口映射和空闲挂起规则。",
-        },
-        security: {
-            title: "安全",
-            subtitle: "配置代理层风险评分，并查看实时禁止唤醒与封禁状态。",
-        },
-        logs: {
-            title: "日志",
-            subtitle: "集中查看虚拟机控制、连接和安全事件。",
-        },
-        system: {
-            title: "系统设置",
-            subtitle: "配置 libvirt、Web 入口、认证和调试行为。",
-        },
+        overview: "概览",
+        vms: "虚拟机",
+        security: "安全",
+        logs: "日志",
+        system: "系统设置",
+    };
+
+    const LOG_TYPE_META = {
+        wake_rdp: { label: "wake", color: "var(--success)", category: "vm" },
+        wake_manual: { label: "wake", color: "var(--success)", category: "vm" },
+        sleep_idle: { label: "sleep", color: "var(--warning)", category: "vm" },
+        sleep_manual: { label: "sleep", color: "var(--warning)", category: "vm" },
+        sleep_schedule: { label: "sleep", color: "var(--warning)", category: "vm" },
+        rdp_connect: { label: "connect", color: "var(--accent-text)", category: "vm" },
+        rdp_disconnect: { label: "disconnect", color: "var(--warning)", category: "vm" },
+        rdp_reject: { label: "reject", color: "var(--danger)", category: "security" },
+        config_save: { label: "config", color: "var(--text-secondary)", category: "system" },
+        security_pending: { label: "pending", color: "var(--warning)", category: "security" },
+        security_auth_fail: { label: "fail", color: "var(--warning)", category: "security" },
+        security_success: { label: "pass", color: "var(--success)", category: "security" },
+        security_ban: { label: "ban", color: "var(--danger)", category: "security" },
+        security_clear: { label: "clear", color: "var(--text-secondary)", category: "security" },
+    };
+    const DEFAULT_LOG_FILTERS = {
+        category: "all",
+        vm_id: "",
+        ip: "",
+        type: "",
+        keyword: "",
+        limit: 160,
     };
 
     let allConfig = window.__INITIAL_CONFIG__ || {};
@@ -27,10 +37,9 @@
     let securityRuntime = {
         summary: {
             total_ips: 0,
-            risky_ips: 0,
-            wake_blocked_ips: 0,
+            pending_ips: 0,
+            failed_auth_ips: 0,
             banned_ips: 0,
-            top_score: 0,
         },
         ips: [],
     };
@@ -47,7 +56,11 @@
         activeConnections: 0,
         activeSince: null,
         lastActivity: null,
+        liveTraffic: null,
     };
+    let selectedSecurityIp = "";
+    let logFilters = { ...DEFAULT_LOG_FILTERS };
+    let securityRulesCollapsed = localStorage.getItem("rdp-buddy-security-rules-collapsed") === "1";
 
     function el(id) {
         return document.getElementById(id);
@@ -116,6 +129,18 @@
         return `${hh}:${mm}:${ss}`;
     }
 
+    function formatBytes(bytes) {
+        const value = Math.max(0, Number(bytes) || 0);
+        if (value < 1024) return `${Math.round(value)} B`;
+        if (value < 1024 * 1024) return `${(value / 1024).toFixed(value < 10 * 1024 ? 1 : 0)} KB`;
+        if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(value < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+        return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`;
+    }
+
+    function formatRate(bytesPerSecond) {
+        return `${formatBytes(bytesPerSecond)}/s`;
+    }
+
     function normalizeFilterChecks(vm) {
         const c = (vm && vm.rdp_filter_checks) || {};
         return {
@@ -133,6 +158,199 @@
         if (checks.x224) enabled.push("X.224");
         if (checks.negotiation) enabled.push("NEG");
         return enabled.length ? `RDP 过滤 · ${enabled.join("/")}` : "RDP 过滤";
+    }
+
+    function buildQuery(params) {
+        const qs = new URLSearchParams();
+        Object.entries(params || {}).forEach(([key, value]) => {
+            if (value === null || value === undefined) return;
+            const text = String(value).trim();
+            if (!text) return;
+            qs.set(key, text);
+        });
+        return qs.toString();
+    }
+
+    function logTypeDisplay(type) {
+        return LOG_TYPE_META[type] || { label: "event", color: "var(--text-secondary)", category: "vm" };
+    }
+
+    function getLogTypeOptions(category) {
+        const current = (category || "all").trim();
+        const options = [{ value: "", label: "全部类型" }];
+        Object.entries(LOG_TYPE_META).forEach(([type, meta]) => {
+            if (current !== "all" && meta.category !== current) return;
+            options.push({ value: type, label: `${meta.label} · ${type}` });
+        });
+        return options;
+    }
+
+    function renderLogList(containerId, items, emptyText, compact = false) {
+        const box = el(containerId);
+        if (!box) return;
+        if (!items || !items.length) {
+            box.innerHTML = `<div class="empty-state">${escHtml(emptyText)}</div>`;
+            return;
+        }
+        box.innerHTML = items.map(item => {
+            const meta = logTypeDisplay(item.type);
+            const vmBadge = item.vm_id && item.vm_id !== "-" ? `<span class="tag tag-neutral">VM ${escHtml(item.vm_id)}</span>` : "";
+            const ipBadge = item.ip ? `<span class="tag tag-neutral">IP ${escHtml(item.ip)}</span>` : "";
+            const pendingBadge = item.meta && item.meta.pending_auth_count !== undefined && item.meta.pending_auth_count !== null && item.meta.pending_auth_count !== ""
+                ? `<span class="tag tag-neutral">待确认 ${escHtml(item.meta.pending_auth_count)}</span>` : "";
+            const failedBadge = item.meta && item.meta.failed_auth_window_count !== undefined && item.meta.failed_auth_window_count !== null && item.meta.failed_auth_window_count !== ""
+                ? `<span class="tag tag-warning">失败 ${escHtml(item.meta.failed_auth_window_count)}</span>` : "";
+            const statusBadge = item.meta && item.meta.status ? renderStatusTag(item.meta.status) : "";
+            const scopeParts = [];
+            if (item.vm_id && item.vm_id !== "-") scopeParts.push(`VM ${item.vm_id}`);
+            if (item.ip) scopeParts.push(`IP ${item.ip}`);
+            if (item.meta && item.meta.pending_auth_count !== undefined && item.meta.pending_auth_count !== null && item.meta.pending_auth_count !== "") {
+                scopeParts.push(`待确认 ${item.meta.pending_auth_count}`);
+            }
+            if (item.meta && item.meta.failed_auth_window_count !== undefined && item.meta.failed_auth_window_count !== null && item.meta.failed_auth_window_count !== "") {
+                scopeParts.push(`失败 ${item.meta.failed_auth_window_count}`);
+            }
+            if (item.meta && item.meta.status) {
+                scopeParts.push(item.meta.status === "banned" ? "已封禁" : item.meta.status === "watching" ? "观察中" : "正常");
+            }
+            const scopeText = scopeParts.join(" · ") || "-";
+            const subtitleParts = [];
+            if (item.meta && item.meta.reason) subtitleParts.push(item.meta.reason);
+            if (item.meta && item.meta.duration_seconds) subtitleParts.push(`${item.meta.duration_seconds}s`);
+            const subtitleText = subtitleParts.join(" · ");
+
+            if (compact) {
+                return `<div class="log-line compact">
+                    <div class="log-compact-head">
+                        <div class="log-compact-badges">
+                            <span class="log-time">${escHtml(item.time || "")}</span>
+                            <span class="log-kind" style="color:${meta.color};">${escHtml(meta.label)}</span>
+                            ${vmBadge}
+                            ${ipBadge}
+                            ${pendingBadge}
+                            ${failedBadge}
+                            ${statusBadge}
+                        </div>
+                        <span class="log-code">${escHtml(item.type || "event")}</span>
+                    </div>
+                    <div class="log-compact-message" title="${escHtml(item.message || "")}">${escHtml(item.message || "")}</div>
+                    ${subtitleText ? `<div class="field-help log-compact-subtitle">${escHtml(subtitleText)}</div>` : ""}
+                </div>`;
+            }
+
+            const scopeInline = scopeText && scopeText !== "-"
+                ? `<span class="log-scope-inline" title="${escHtml(scopeText)}">${escHtml(scopeText)}</span>`
+                : "";
+            return `<div class="log-line" title="${escHtml(item.message || "")}">
+                <span class="log-time">${escHtml(item.time || "")}</span>
+                <span class="log-kind" style="color:${meta.color};">${escHtml(meta.label)}</span>
+                <span class="log-message-wrap">${scopeInline}<span class="log-message">${escHtml(item.message || "")}</span></span>
+                <span class="log-code" title="${escHtml(item.type || "event")}">${escHtml(item.type || "event")}</span>
+            </div>`;
+        }).join("");
+    }
+
+    async function fetchLogItems(filters = {}) {
+        const query = buildQuery({
+            limit: filters.limit || DEFAULT_LOG_FILTERS.limit,
+            vm_id: filters.vm_id,
+            ip: filters.ip,
+            type: filters.type,
+            category: filters.category || "all",
+            keyword: filters.keyword,
+        });
+        const res = await fetch(`/api/logs?${query}`);
+        const data = await res.json();
+        return Array.isArray(data.items) ? data.items : [];
+    }
+
+    function populateLogFilterControls() {
+        const vmSelect = el("log-filter-vm");
+        const typeSelect = el("log-filter-type");
+        const ipList = el("log-ip-options");
+        if (!vmSelect || !typeSelect || !ipList) return;
+
+        const currentVm = logFilters.vm_id || "";
+        const currentCategory = logFilters.category || "all";
+        const currentType = logFilters.type || "";
+
+        const vmOptions = ['<option value="">全部 VM</option>'].concat(
+            (allConfig.vms || []).map(vm => `<option value="${escHtml(vm.id)}">${escHtml(vm.id)}</option>`)
+        );
+        vmSelect.innerHTML = vmOptions.join("");
+        vmSelect.value = currentVm;
+
+        const typeOptions = getLogTypeOptions(currentCategory).map(option =>
+            `<option value="${escHtml(option.value)}">${escHtml(option.label)}</option>`
+        );
+        typeSelect.innerHTML = typeOptions.join("");
+        typeSelect.value = currentType;
+        if (typeSelect.value !== currentType) typeSelect.value = "";
+
+        ipList.innerHTML = (securityRuntime.ips || []).map(item =>
+            `<option value="${escHtml(item.ip)}"></option>`
+        ).join("");
+
+        if (el("log-filter-category")) el("log-filter-category").value = currentCategory;
+        if (el("log-filter-ip")) el("log-filter-ip").value = logFilters.ip || "";
+        if (el("log-filter-keyword")) el("log-filter-keyword").value = logFilters.keyword || "";
+    }
+
+    function readLogFiltersFromForm() {
+        return {
+            category: el("log-filter-category")?.value || "all",
+            vm_id: el("log-filter-vm")?.value || "",
+            ip: (el("log-filter-ip")?.value || "").trim(),
+            type: el("log-filter-type")?.value || "",
+            keyword: (el("log-filter-keyword")?.value || "").trim(),
+            limit: DEFAULT_LOG_FILTERS.limit,
+        };
+    }
+
+    function describeLogFilters(filters) {
+        const parts = [];
+        if (filters.category && filters.category !== "all") parts.push(`分类 ${filters.category}`);
+        if (filters.vm_id) parts.push(`VM ${filters.vm_id}`);
+        if (filters.ip) parts.push(`IP ${filters.ip}`);
+        if (filters.type) parts.push(`类型 ${filters.type}`);
+        if (filters.keyword) parts.push(`关键字 ${filters.keyword}`);
+        return parts.length ? `当前筛选：${parts.join(" · ")}` : "";
+    }
+
+    async function refreshOverviewLogs() {
+        const vm = currentVm();
+        if (!vm) {
+            renderLogList("overview-vm-log-list", [], "", true);
+            renderLogList("overview-security-log-list", [], "", true);
+            return;
+        }
+        try {
+            const [vmLogs, securityLogs] = await Promise.all([
+                fetchLogItems({ vm_id: vm.id, limit: 8, category: "all" }),
+                fetchLogItems({ vm_id: vm.id, limit: 8, category: "security" }),
+            ]);
+            renderLogList("overview-vm-log-list", vmLogs, "", true);
+            renderLogList("overview-security-log-list", securityLogs, "", true);
+        } catch (err) {
+            renderLogList("overview-vm-log-list", [], "", true);
+            renderLogList("overview-security-log-list", [], "", true);
+        }
+    }
+
+    async function refreshSecurityIpLogs() {
+        const badge = el("security-selected-ip");
+        if (!selectedSecurityIp) {
+            if (badge) badge.innerText = "未选择";
+            renderLogList("security-ip-log-container", [], "", true);
+            return;
+        }
+        if (badge) badge.innerText = selectedSecurityIp;
+        try {
+            const items = await fetchLogItems({ ip: selectedSecurityIp, limit: 40, category: "all" });
+            renderLogList("security-ip-log-container", items, "", true);
+        } catch (err) {
+            renderLogList("security-ip-log-container", [], "", true);
+        }
     }
 
     function showToast(msg) {
@@ -159,9 +377,7 @@
         document.querySelectorAll(".nav-item").forEach(node => {
             node.classList.toggle("active", node.dataset.page === currentPage);
         });
-        const meta = PAGE_META[currentPage] || PAGE_META.overview;
-        el("page-title").innerText = meta.title;
-        el("page-subtitle").innerText = meta.subtitle;
+        el("page-title").innerText = PAGE_META[currentPage] || PAGE_META.overview;
         document.querySelectorAll(".page-section").forEach(node => {
             node.classList.toggle("active", node.dataset.page === currentPage);
         });
@@ -190,34 +406,49 @@
         renderVmTabs();
         updateVmDisplay(currentVm());
         fetchVmState();
+        refreshOverviewLogs();
     };
 
+    function _setSummaryValue(id, value, tone) {
+        const node = el(id);
+        if (!node) return;
+        node.innerText = String(value);
+        node.classList.toggle("is-warning", tone === "warning");
+        node.classList.toggle("is-danger", tone === "danger");
+    }
+
     function renderOverviewSummary() {
-        el("overview-active-connections").innerText = String(sessionState.activeConnections || 0);
-        el("overview-wake-blocked").innerText = String(securityRuntime.summary.wake_blocked_ips || 0);
-        el("overview-banned-ips").innerText = String(securityRuntime.summary.banned_ips || 0);
-        el("overview-top-score").innerText = String(securityRuntime.summary.top_score || 0);
+        const summary = securityRuntime.summary || {};
+        _setSummaryValue("overview-active-connections", sessionState.activeConnections || 0);
+        _setSummaryValue("overview-pending-ips", summary.pending_ips || 0,
+            (summary.pending_ips || 0) > 0 ? "warning" : "");
+        _setSummaryValue("overview-failed-auth-ips", summary.failed_auth_ips || 0,
+            (summary.failed_auth_ips || 0) > 0 ? "warning" : "");
+        _setSummaryValue("overview-banned-ips", summary.banned_ips || 0,
+            (summary.banned_ips || 0) > 0 ? "danger" : "");
         const parts = [];
-        if ((securityRuntime.summary.wake_blocked_ips || 0) > 0) {
-            parts.push(`禁止唤醒 ${securityRuntime.summary.wake_blocked_ips}`);
+        if ((securityRuntime.summary.pending_ips || 0) > 0) {
+            parts.push(`待确认 ${securityRuntime.summary.pending_ips}`);
+        }
+        if ((securityRuntime.summary.failed_auth_ips || 0) > 0) {
+            parts.push(`失败认证 ${securityRuntime.summary.failed_auth_ips}`);
         }
         if ((securityRuntime.summary.banned_ips || 0) > 0) {
             parts.push(`已封禁 ${securityRuntime.summary.banned_ips}`);
         }
-        if (!parts.length) parts.push("当前没有命中的封禁或禁止唤醒");
-        el("vm-security-inline").innerText = parts.join("，");
+        el("vm-security-inline").innerText = parts.length ? parts.join("，") : "当前未发现异常认证";
     }
 
     function renderOverviewRiskList() {
         const box = el("overview-risk-list");
-        const rows = (securityRuntime.ips || []).filter(item => item.score > 0).slice(0, 5);
+        const rows = (securityRuntime.ips || []).filter(item => item.status === "banned" || item.pending_auth_count > 0 || item.failed_auth_window_count > 0).slice(0, 5);
         if (!rows.length) {
-            box.innerHTML = '<div class="empty-state">当前没有高风险 IP。</div>';
+            box.innerHTML = '<div class="empty-state">当前没有待确认或封禁中的 IP</div>';
             return;
         }
         box.innerHTML = rows.map(item => {
             const status = renderStatusTag(item.status);
-            const reason = item.last_reason || "等待下一次命中";
+            const reason = item.last_reason || "";
             return `<div class="list-item">
                 <div class="action-row">
                     <div>
@@ -226,7 +457,8 @@
                     </div>
                     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                         ${status}
-                        <span class="tag tag-neutral">分数 ${item.score}</span>
+                        <span class="tag tag-neutral">待确认 ${item.pending_auth_count || 0}</span>
+                        <span class="tag tag-neutral">失败 ${item.failed_auth_window_count || 0}</span>
                     </div>
                 </div>
             </div>`;
@@ -235,7 +467,7 @@
 
     function renderStatusTag(status) {
         if (status === "banned") return '<span class="tag tag-danger">已封禁</span>';
-        if (status === "wake_blocked") return '<span class="tag tag-warning">禁止唤醒</span>';
+        if (status === "watching") return '<span class="tag tag-warning">观察中</span>';
         return '<span class="tag tag-success">正常</span>';
     }
 
@@ -251,6 +483,8 @@
             el("vm-idle").innerText = "-";
             el("vm-autowake").innerText = "-";
             el("vm-rdp-status").innerText = "-";
+            el("vm-live-throughput").innerText = "上行 0 B/s · 下行 0 B/s";
+            el("vm-session-traffic").innerText = "上行 0 B · 下行 0 B";
             el("vm-last-activity").innerText = "-";
             el("status-text").innerText = "-";
             el("status-dot").className = "status-dot status-unknown";
@@ -258,7 +492,8 @@
             el("btn-sleep").disabled = true;
             el("btn-download").disabled = true;
             el("vm-filter-badge").style.display = "none";
-            el("vm-selection-help").innerText = "当前没有虚拟机配置";
+            renderLogList("overview-vm-log-list", [], "", true);
+            renderLogList("overview-security-log-list", [], "", true);
             return;
         }
 
@@ -270,6 +505,8 @@
         el("vm-suspend").innerText = vm.suspend_mode || "-";
         el("vm-idle").innerText = (vm.idle_timeout || 0) > 0 ? `${vm.idle_timeout} 分钟` : "关闭";
         el("vm-autowake").innerText = vm.auto_wake ? "已启用" : "已关闭";
+        el("vm-live-throughput").innerText = "上行 0 B/s · 下行 0 B/s";
+        el("vm-session-traffic").innerText = "上行 0 B · 下行 0 B";
         el("vm-last-activity").innerText = "-";
         el("btn-wake").disabled = false;
         el("btn-sleep").disabled = false;
@@ -282,7 +519,6 @@
         } else {
             badge.style.display = "none";
         }
-        el("vm-selection-help").innerText = `当前查看 ${vm.id}`;
         renderRdpStatus();
     }
 
@@ -312,9 +548,27 @@
         node.innerHTML = `<span style="color:var(--text-secondary)">空闲中</span> · ${formatDuration(idleSeconds)}`;
     }
 
+    function renderVmTraffic() {
+        const throughputNode = el("vm-live-throughput");
+        const sessionNode = el("vm-session-traffic");
+        if (!throughputNode || !sessionNode) return;
+        const live = sessionState.liveTraffic || {};
+        throughputNode.innerText = `上行 ${formatRate(live.c2s_bps || 0)} · 下行 ${formatRate(live.s2c_bps || 0)}`;
+        const sessionC2s = live.session_c2s_bytes || 0;
+        const sessionS2c = live.session_s2c_bytes || 0;
+        const activeStart = live.session_started_at || sessionState.activeSince || null;
+        const duration = sessionState.rdpActive
+            ? (activeStart ? formatDuration((Date.now() / 1000) - activeStart) : null)
+            : (live.last_session_duration_seconds ? formatDuration(live.last_session_duration_seconds) : null);
+        sessionNode.innerText = `上行 ${formatBytes(sessionC2s)} · 下行 ${formatBytes(sessionS2c)}` + (duration ? ` · ${duration}` : "");
+    }
+
     function startSessionTicker() {
         if (sessionTickTimer) clearInterval(sessionTickTimer);
-        sessionTickTimer = setInterval(renderRdpStatus, 1000);
+        sessionTickTimer = setInterval(() => {
+            renderRdpStatus();
+            renderVmTraffic();
+        }, 1000);
     }
 
     async function fetchVmState() {
@@ -332,6 +586,7 @@
                 activeConnections: data.active_connections || 0,
                 activeSince: data.active_since || null,
                 lastActivity: data.last_activity || null,
+                liveTraffic: data.live_traffic || null,
             };
             el("status-text").innerText = data.state || "-";
             const dot = el("status-dot");
@@ -342,11 +597,14 @@
             else dot.classList.add("status-unknown");
             el("vm-last-activity").innerText = formatTs(data.last_activity);
             renderRdpStatus();
+            renderVmTraffic();
             renderOverviewSummary();
         } catch (err) {
             el("status-text").innerText = "获取失败";
             el("status-dot").className = "status-dot status-unknown";
             el("vm-rdp-status").innerText = "获取失败";
+            el("vm-live-throughput").innerText = "上行 0 B/s · 下行 0 B/s";
+            el("vm-session-traffic").innerText = "上行 0 B · 下行 0 B";
             el("vm-last-activity").innerText = "-";
         }
     }
@@ -367,6 +625,7 @@
             showToast(data.message || "操作完成");
             fetchVmState();
             fetchLogs();
+            refreshOverviewLogs();
         } catch (err) {
             showToast("操作失败");
         }
@@ -408,18 +667,18 @@
     function renderVmDomainPreviewText(name) {
         const target = (name || "").trim();
         if (!target) {
-            return "从下拉列表选择虚拟机后，会自动回填 IP；若没有拿到 IP，会提示你手动填写。";
+            return "";
         }
         const detail = findLibvirtDomainDetail(target);
         if (!detail) {
-            return "当前列表里没有这个名称，请先点击读取虚机。";
+            return "";
         }
         const parts = [];
         if (detail.state) parts.push(`状态 ${detail.state}`);
         if (detail.vcpus) parts.push(`${detail.vcpus} vCPU`);
         if (detail.max_memory_mib) parts.push(`${detail.max_memory_mib} MiB`);
         const ip = getPreferredDomainIp(detail);
-        parts.push(ip ? `IP ${ip}` : "未读取到 IP，请手动填写");
+        parts.push(ip ? `IP ${ip}` : "");
         return parts.join(" · ");
     }
 
@@ -452,8 +711,34 @@
         }).join("");
     }
 
+    window.syncVmFilterHierarchy = function syncVmFilterHierarchy(vmId) {
+        const parent = document.querySelector(`.vm-frdpfilter[data-vm-id="${vmId}"]`);
+        if (!parent) return;
+        const children = Array.from(document.querySelectorAll(`.vm-filter-child[data-vm-id="${vmId}"]`));
+        const childWrap = document.querySelector(`.vm-filter-children[data-vm-id="${vmId}"]`);
+        if (!parent.checked) {
+            children.forEach(node => {
+                node.checked = false;
+                node.disabled = true;
+            });
+            if (childWrap) childWrap.classList.add("is-disabled");
+            return;
+        }
+        children.forEach(node => {
+            node.disabled = false;
+        });
+        if (!children.some(node => node.checked)) {
+            const tpkt = document.querySelector(`.vm-frdptpkt[data-vm-id="${vmId}"]`);
+            const x224 = document.querySelector(`.vm-frdpx224[data-vm-id="${vmId}"]`);
+            if (tpkt) tpkt.checked = true;
+            if (x224) x224.checked = true;
+        }
+        if (childWrap) childWrap.classList.remove("is-disabled");
+    };
+
     function renderVmForm(vm) {
         const checks = normalizeFilterChecks(vm);
+        const filterEnabled = vm.rdp_filter !== false;
         return `<div class="list-item">
             <div class="action-row" style="margin-bottom:12px;">
                 <div>
@@ -504,24 +789,26 @@
                     </label>
                 </div>
                 <div class="field-group full">
-                    <label class="field-label">RDP 过滤</label>
-                    <div style="display:flex;flex-wrap:wrap;gap:14px;">
-                        <label class="field-help" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
-                            <input type="checkbox" class="vm-frdpfilter" data-vm-id="${escHtml(vm.id)}" ${vm.rdp_filter !== false ? "checked" : ""} style="accent-color:var(--accent);">
+                    <label class="field-label" title="总开关关闭时协议校验一并停用；重新启用默认恢复 TPKT / X.224">RDP 过滤</label>
+                    <div class="filter-tree">
+                        <label class="field-help filter-option">
+                            <input type="checkbox" class="vm-frdpfilter" data-vm-id="${escHtml(vm.id)}" ${filterEnabled ? "checked" : ""} onchange="syncVmFilterHierarchy('${escHtml(vm.id)}')">
                             <span>启用过滤</span>
                         </label>
-                        <label class="field-help" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
-                            <input type="checkbox" class="vm-frdptpkt" data-vm-id="${escHtml(vm.id)}" ${checks.tpkt ? "checked" : ""} style="accent-color:var(--accent);">
-                            <span>校验 TPKT</span>
-                        </label>
-                        <label class="field-help" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
-                            <input type="checkbox" class="vm-frdpx224" data-vm-id="${escHtml(vm.id)}" ${checks.x224 ? "checked" : ""} style="accent-color:var(--accent);">
-                            <span>校验 X.224</span>
-                        </label>
-                        <label class="field-help" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
-                            <input type="checkbox" class="vm-frdpneg" data-vm-id="${escHtml(vm.id)}" ${checks.negotiation ? "checked" : ""} style="accent-color:var(--accent);">
-                            <span>校验 Negotiation</span>
-                        </label>
+                        <div class="filter-children ${filterEnabled ? "" : "is-disabled"}" data-vm-id="${escHtml(vm.id)}">
+                            <label class="field-help filter-option">
+                                <input type="checkbox" class="vm-frdptpkt vm-filter-child" data-vm-id="${escHtml(vm.id)}" ${checks.tpkt ? "checked" : ""} ${filterEnabled ? "" : "disabled"}>
+                                <span>校验 TPKT</span>
+                            </label>
+                            <label class="field-help filter-option">
+                                <input type="checkbox" class="vm-frdpx224 vm-filter-child" data-vm-id="${escHtml(vm.id)}" ${checks.x224 ? "checked" : ""} ${filterEnabled ? "" : "disabled"}>
+                                <span>校验 X.224</span>
+                            </label>
+                            <label class="field-help filter-option">
+                                <input type="checkbox" class="vm-frdpneg vm-filter-child" data-vm-id="${escHtml(vm.id)}" ${checks.negotiation ? "checked" : ""} ${filterEnabled ? "" : "disabled"}>
+                                <span>校验 Negotiation</span>
+                            </label>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -629,8 +916,8 @@
             if (data.status === "success") {
                 libvirtDomainDetails = Array.isArray(data.details) ? data.details : [];
                 hint.innerText = libvirtDomainDetails.length
-                    ? `已读取 ${libvirtDomainDetails.length} 台虚拟机，可在虚拟机页下拉选择并自动回填 IP`
-                    : "当前 libvirt 连接下没有虚拟机";
+                    ? `已读取 ${libvirtDomainDetails.length} 台虚拟机`
+                    : "当前连接下没有虚拟机";
                 renderVmList();
                 if (showToastOnSuccess) showToast(`已读取 ${libvirtDomainDetails.length} 台虚拟机详情`);
             } else {
@@ -647,6 +934,24 @@
     }
     window.fetchLibvirtDomains = fetchLibvirtDomains;
 
+    function applySecurityRulesCollapsedState() {
+        const body = el("sec-rules-body");
+        const button = el("sec-rules-collapse-btn");
+        if (!body || !button) return;
+        body.hidden = securityRulesCollapsed;
+        button.classList.toggle("collapsed", securityRulesCollapsed);
+        button.setAttribute("aria-expanded", securityRulesCollapsed ? "false" : "true");
+        const label = button.querySelector(".label");
+        if (label) label.innerText = securityRulesCollapsed ? "展开" : "收起";
+        button.title = securityRulesCollapsed ? "展开认证失败封禁规则" : "收起认证失败封禁规则";
+    }
+
+    window.toggleSecurityRulesCollapse = function toggleSecurityRulesCollapse() {
+        securityRulesCollapsed = !securityRulesCollapsed;
+        localStorage.setItem("rdp-buddy-security-rules-collapsed", securityRulesCollapsed ? "1" : "0");
+        applySecurityRulesCollapsedState();
+    };
+
     function renderSystemConfig() {
         el("s-libvirt-uri").value = allConfig.libvirt_uri || "";
         el("s-web-port").value = allConfig.web_port || 9090;
@@ -660,115 +965,115 @@
 
     function renderSecurityConfig() {
         const sec = allConfig.security || {};
-        const scores = sec.scores || {};
-        const thresholds = sec.thresholds || {};
-        const durations = sec.durations || {};
         setToggle("sec-enabled-toggle", sec.enabled !== false);
-        el("sec-short-seconds").value = scores.short_disconnect_no_basic?.max_seconds ?? 3;
-        el("sec-short-delta").value = scores.short_disconnect_no_basic?.delta ?? 1;
-        el("sec-basic-seconds").value = scores.basic_disconnect?.max_seconds ?? 10;
-        el("sec-basic-delta").value = scores.basic_disconnect?.delta ?? 3;
-        el("sec-wake-seconds").value = scores.wake_disconnect?.max_seconds ?? 20;
-        el("sec-wake-delta").value = scores.wake_disconnect?.delta ?? 4;
-        el("sec-repeat-window").value = scores.repeat_attempt?.window_minutes ?? 10;
-        el("sec-repeat-delta").value = scores.repeat_attempt?.delta ?? 2;
-        el("sec-stable-seconds").value = scores.stable_session?.min_seconds ?? 120;
-        el("sec-stable-delta").value = scores.stable_session?.delta ?? -10;
-        el("sec-decay-interval").value = scores.decay?.interval_minutes ?? 10;
-        el("sec-decay-delta").value = scores.decay?.delta ?? -1;
-        el("sec-threshold-wake").value = thresholds.wake_block ?? 8;
-        el("sec-threshold-temp").value = thresholds.temp_ban ?? 14;
-        el("sec-threshold-long").value = thresholds.long_ban ?? 20;
-        el("sec-duration-wake").value = durations.wake_block_minutes ?? 30;
-        el("sec-duration-temp").value = durations.temp_ban_minutes ?? 30;
-        el("sec-duration-long").value = durations.long_ban_minutes ?? 360;
+        applySecurityEnabledState();
+        el("sec-auth-phase-max").value = sec.auth_phase_max_s2c_bytes ?? 32768;
+        el("sec-success-min").value = sec.desktop_success_min_s2c_bytes ?? 262144;
+        el("sec-pending-grace").value = sec.pending_grace_seconds ?? 45;
+        el("sec-failed-window").value = sec.failed_auth_window_minutes ?? 5;
+        el("sec-ban-threshold").value = sec.failed_auth_ban_threshold ?? 3;
+        el("sec-ban-minutes").value = sec.ban_minutes ?? 60;
         el("sec-whitelist").value = (sec.whitelist || []).join("\n");
+        applySecurityRulesCollapsedState();
     }
 
     function collectSecurityFormData() {
         return {
             enabled: getToggle("sec-enabled-toggle"),
-            scores: {
-                short_disconnect_no_basic: {
-                    enabled: true,
-                    max_seconds: parseInt(el("sec-short-seconds").value, 10) || 3,
-                    delta: parseInt(el("sec-short-delta").value, 10) || 1,
-                },
-                basic_disconnect: {
-                    enabled: true,
-                    max_seconds: parseInt(el("sec-basic-seconds").value, 10) || 10,
-                    delta: parseInt(el("sec-basic-delta").value, 10) || 3,
-                },
-                wake_disconnect: {
-                    enabled: true,
-                    max_seconds: parseInt(el("sec-wake-seconds").value, 10) || 20,
-                    delta: parseInt(el("sec-wake-delta").value, 10) || 4,
-                },
-                repeat_attempt: {
-                    enabled: true,
-                    window_minutes: parseInt(el("sec-repeat-window").value, 10) || 10,
-                    delta: parseInt(el("sec-repeat-delta").value, 10) || 2,
-                },
-                stable_session: {
-                    enabled: true,
-                    min_seconds: parseInt(el("sec-stable-seconds").value, 10) || 120,
-                    delta: parseInt(el("sec-stable-delta").value, 10) || -10,
-                },
-                decay: {
-                    enabled: true,
-                    interval_minutes: parseInt(el("sec-decay-interval").value, 10) || 10,
-                    delta: parseInt(el("sec-decay-delta").value, 10) || -1,
-                },
-            },
-            thresholds: {
-                wake_block: parseInt(el("sec-threshold-wake").value, 10) || 8,
-                temp_ban: parseInt(el("sec-threshold-temp").value, 10) || 14,
-                long_ban: parseInt(el("sec-threshold-long").value, 10) || 20,
-            },
-            durations: {
-                wake_block_minutes: parseInt(el("sec-duration-wake").value, 10) || 30,
-                temp_ban_minutes: parseInt(el("sec-duration-temp").value, 10) || 30,
-                long_ban_minutes: parseInt(el("sec-duration-long").value, 10) || 360,
-            },
-            whitelist: el("sec-whitelist").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean),
+            auth_phase_max_s2c_bytes: parseInt(el("sec-auth-phase-max").value, 10) || 32768,
+            desktop_success_min_s2c_bytes: parseInt(el("sec-success-min").value, 10) || 262144,
+            pending_grace_seconds: parseInt(el("sec-pending-grace").value, 10) || 45,
+            failed_auth_window_minutes: parseInt(el("sec-failed-window").value, 10) || 5,
+            failed_auth_ban_threshold: parseInt(el("sec-ban-threshold").value, 10) || 3,
+            ban_minutes: parseInt(el("sec-ban-minutes").value, 10) || 60,
+            whitelist: el("sec-whitelist").value
+                .split(String.fromCharCode(10))
+                .map(line => line.split(String.fromCharCode(13)).join("").trim())
+                .filter(Boolean),
         };
     }
 
+    function applySecurityEnabledState() {
+        const enabled = getToggle("sec-enabled-toggle");
+        const body = el("sec-rules-body");
+        const banner = el("sec-rules-banner");
+        const label = el("sec-enabled-label");
+        if (body) body.classList.toggle("panel-disabled", !enabled);
+        if (banner) {
+            banner.className = "security-status-banner is-disabled";
+            banner.innerText = "安全功能已关闭：仅转发流量，不统计失败认证，也不封禁 IP";
+            banner.style.display = enabled ? "none" : "";
+        }
+        if (label) {
+            label.innerText = "安全功能";
+        }
+    }
+
+    window.toggleSecurityEnabled = function toggleSecurityEnabled() {
+        const node = el("sec-enabled-toggle");
+        if (!node) return;
+        node.classList.toggle("on");
+        applySecurityEnabledState();
+    };
+
     function renderSecurityRuntime() {
         const summary = securityRuntime.summary || {};
-        el("security-total-ips").innerText = String(summary.total_ips || 0);
-        el("security-risky-ips").innerText = String(summary.risky_ips || 0);
-        el("security-wake-blocked-ips").innerText = String(summary.wake_blocked_ips || 0);
-        el("security-banned-ips").innerText = String(summary.banned_ips || 0);
+        _setSummaryValue("security-total-ips", summary.total_ips || 0);
+        _setSummaryValue("security-pending-ips", summary.pending_ips || 0,
+            (summary.pending_ips || 0) > 0 ? "warning" : "");
+        _setSummaryValue("security-failed-auth-ips", summary.failed_auth_ips || 0,
+            (summary.failed_auth_ips || 0) > 0 ? "warning" : "");
+        _setSummaryValue("security-banned-ips", summary.banned_ips || 0,
+            (summary.banned_ips || 0) > 0 ? "danger" : "");
 
         const body = el("security-ip-list");
         const rows = securityRuntime.ips || [];
         if (!rows.length) {
-            body.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-secondary);">当前没有记录到 IP 风险状态。</td></tr>';
+            selectedSecurityIp = "";
+            body.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--text-secondary);">暂无安全状态</td></tr>';
             renderOverviewRiskList();
             renderOverviewSummary();
+            populateLogFilterControls();
+            refreshSecurityIpLogs();
             return;
         }
+        if (!rows.some(item => item.ip === selectedSecurityIp)) {
+            selectedSecurityIp = rows[0].ip;
+        }
         body.innerHTML = rows.map(item => {
-            return `<tr>
+            const selected = item.ip === selectedSecurityIp ? "table-row-active" : "";
+            return `<tr class="table-row-clickable ${selected}" onclick="selectSecurityIp('${escHtml(item.ip)}')">
                 <td><strong>${escHtml(item.ip)}</strong></td>
                 <td>${renderStatusTag(item.status)}</td>
-                <td><strong>${item.score}</strong></td>
+                <td><strong>${item.pending_auth_count || 0}</strong></td>
+                <td><strong>${item.failed_auth_window_count || 0}</strong></td>
                 <td>${escHtml(item.last_reason || "-")}</td>
                 <td>
                     <div>${escHtml(item.last_seen || "-")}</div>
-                    <div class="field-help">${escHtml(item.last_stage || "-")} · ${item.last_duration_seconds || 0}s</div>
+                    <div class="field-help">${escHtml(item.last_stage || "-")} · ${(item.last_duration_seconds ?? 0)}s · 下行 ${(item.last_bytes_vm_to_client || 0)}B</div>
                 </td>
                 <td>
-                    <div>短断开 ${item.short_failures}</div>
-                    <div class="field-help">稳定 ${item.stable_sessions} · 重复 ${item.recent_attempts}</div>
+                    <div>成功 ${item.successful_sessions || 0} · 历史失败 ${item.failed_auth_total || 0}</div>
+                    <div class="field-help">上次成功 ${escHtml(item.last_success_at || "-")} · 封禁 ${item.ban_count || 0} 次</div>
                 </td>
-                <td><button class="btn-ghost" onclick="clearSecurityState('${escHtml(item.ip)}')">清除</button></td>
+                <td>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                        <button class="btn-ghost" onclick="event.stopPropagation(); selectSecurityIp('${escHtml(item.ip)}')">明细</button>
+                        <button class="btn-ghost" onclick="event.stopPropagation(); clearSecurityState('${escHtml(item.ip)}')">清除</button>
+                    </div>
+                </td>
             </tr>`;
         }).join("");
         renderOverviewRiskList();
         renderOverviewSummary();
+        populateLogFilterControls();
+        refreshSecurityIpLogs();
     }
+
+    window.selectSecurityIp = function selectSecurityIp(ip) {
+        selectedSecurityIp = ip;
+        renderSecurityRuntime();
+    };
 
     async function fetchSecurityRuntime() {
         try {
@@ -794,9 +1099,11 @@
             });
             const data = await res.json();
             if (data.status === "success") {
+                if (selectedSecurityIp === ip) selectedSecurityIp = "";
                 showToast(`已清除 ${ip} 的安全状态`);
                 fetchSecurityRuntime();
                 fetchLogs();
+                refreshOverviewLogs();
             }
         } catch (err) {
             showToast("清除失败");
@@ -813,60 +1120,54 @@
             });
             const data = await res.json();
             if (data.status === "success") {
+                selectedSecurityIp = "";
                 showToast("已清空全部安全状态");
                 fetchSecurityRuntime();
                 fetchLogs();
+                refreshOverviewLogs();
             }
         } catch (err) {
             showToast("清空失败");
         }
     };
 
-    function logTypeDisplay(type) {
-        const map = {
-            wake_rdp: ["wake", "var(--success)"],
-            wake_manual: ["wake", "var(--success)"],
-            sleep_idle: ["sleep", "var(--warning)"],
-            sleep_manual: ["sleep", "var(--warning)"],
-            sleep_schedule: ["sleep", "var(--warning)"],
-            rdp_connect: ["connect", "var(--accent-text)"],
-            rdp_disconnect: ["disconnect", "var(--warning)"],
-            rdp_reject: ["reject", "var(--danger)"],
-            config_save: ["config", "var(--text-secondary)"],
-            security_score: ["risk", "var(--warning)"],
-            security_wake_block: ["block", "var(--warning)"],
-            security_ban: ["ban", "var(--danger)"],
-            security_clear: ["clear", "var(--text-secondary)"],
-        };
-        return map[type] || ["event", "var(--text-secondary)"];
-    }
+    window.refreshSecurityIpLogs = refreshSecurityIpLogs;
+
+    window.applyLogFilters = async function applyLogFilters() {
+        logFilters = readLogFiltersFromForm();
+        populateLogFilterControls();
+        await fetchLogs();
+    };
+
+    window.resetLogFilters = async function resetLogFilters() {
+        logFilters = { ...DEFAULT_LOG_FILTERS };
+        populateLogFilterControls();
+        await fetchLogs();
+    };
 
     async function fetchLogs() {
         try {
-            const res = await fetch("/api/logs?limit=120");
-            const logs = await res.json();
-            const box = el("log-container");
-            if (!logs || !logs.length) {
-                box.innerHTML = '<div class="empty-state">暂无日志。</div>';
-                return;
+            const items = await fetchLogItems(logFilters);
+            renderLogList("log-container", items, "", false);
+            if (el("log-summary-text")) {
+                const desc = describeLogFilters(logFilters);
+                el("log-summary-text").innerText = desc ? `${desc} · 最近 ${items.length} 条` : `最近 ${items.length} 条`;
             }
-            box.innerHTML = logs.map(item => {
-                const tag = logTypeDisplay(item.type);
-                return `<div class="log-line">
-                    <span class="log-time">${escHtml(item.time || "")}</span>
-                    <span style="min-width:60px;color:${tag[1]};font-weight:700;">${tag[0]}</span>
-                    <span style="min-width:48px;color:var(--text-tertiary);font-family:Consolas,monospace;">${escHtml(item.vm_id || "-")}</span>
-                    <span style="color:var(--text-primary);">${escHtml(item.message || "")}</span>
-                </div>`;
-            }).join("");
         } catch (err) {
-            el("log-container").innerHTML = '<div class="empty-state">日志加载失败。</div>';
+            renderLogList("log-container", [], "", false);
+            if (el("log-summary-text")) {
+                el("log-summary-text").innerText = "";
+            }
         }
     }
 
     function startLogPolling() {
         if (logPollTimer) clearInterval(logPollTimer);
-        logPollTimer = setInterval(fetchLogs, 5000);
+        logPollTimer = setInterval(() => {
+            fetchLogs();
+            refreshOverviewLogs();
+            refreshSecurityIpLogs();
+        }, 5000);
     }
 
     window.clearLogs = function clearLogs() {
@@ -934,6 +1235,7 @@
             fetchVmState();
             fetchSecurityRuntime();
             fetchLogs();
+            refreshOverviewLogs();
             fetchLibvirtDomains(false);
             showToast(`配置已保存，共 ${(allConfig.vms || []).length} 台 VM`);
         } catch (err) {
@@ -955,6 +1257,7 @@
             fetchVmState();
             fetchSecurityRuntime();
             fetchLogs();
+            refreshOverviewLogs();
             fetchLibvirtDomains(false);
             showToast("已恢复默认配置");
         } catch (err) {
@@ -970,6 +1273,7 @@
         renderSystemConfig();
         renderSecurityConfig();
         renderVmList();
+        populateLogFilterControls();
         updateVmDisplay(currentVm());
         renderSecurityRuntime();
         renderOverviewRiskList();
@@ -978,6 +1282,20 @@
     document.addEventListener("click", function (event) {
         const nav = event.target.closest(".nav-item");
         if (nav) setPage(nav.dataset.page);
+    });
+    el("log-filter-category")?.addEventListener("change", () => {
+        logFilters.category = el("log-filter-category").value || "all";
+        if (logFilters.category !== "all" && logFilters.type) {
+            const meta = LOG_TYPE_META[logFilters.type];
+            if (!meta || meta.category !== logFilters.category) logFilters.type = "";
+        }
+        populateLogFilterControls();
+    });
+    el("log-filter-keyword")?.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") applyLogFilters();
+    });
+    el("log-filter-ip")?.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") applyLogFilters();
     });
 
     el("btn-wake").addEventListener("click", () => controlVm("wake"));
@@ -1000,6 +1318,7 @@
         fetchLibvirtDomains(false);
         fetchSecurityRuntime();
         fetchLogs();
+        refreshOverviewLogs();
         restartStatePolling();
         startLogPolling();
         startSecurityPolling();

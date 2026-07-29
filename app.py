@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Flask 应用入口：路由注册 + 启动编排"""
+import hmac
 import socket
 import threading
 import time
@@ -9,12 +10,13 @@ from flask import Flask, jsonify, render_template, request
 import config
 import logs
 import security
+from connection_traces import trim_connection_trace_file, ensure_connection_trace_file, write_trace_marker
 from virsh import (virsh_cmd, wake_vm, sleep_vm, get_vm_state,
                    list_domain_details)
 from proxy import (mark_activity, start_all_listeners, sync_listeners,
                    idle_monitor_loop, has_active_connection,
                    get_active_connection_count, get_last_activity,
-                   get_active_connection_since)
+                   get_active_connection_since, get_vm_live_traffic)
 
 # ================= Flask 应用 =================
 app = Flask(__name__)
@@ -107,6 +109,7 @@ def api_vm_state(vm_id):
         "active_connections": get_active_connection_count(vm_id),
         "active_since": int(get_active_connection_since(vm_id) or 0) or None,
         "last_activity": int(last) if last else None,
+        "live_traffic": get_vm_live_traffic(vm_id),
     })
 
 
@@ -117,10 +120,12 @@ def api_vm_wake(vm_id):
     if not vm:
         return jsonify({"error": "VM 不存在"}), 404
     uri = config.get_config()["libvirt_uri"]
-    msg = wake_vm(vm, uri)
-    mark_activity(vm_id)
+    ok, msg = wake_vm(vm, uri)
+    if ok:
+        mark_activity(vm_id)
     logs.add_log("wake_manual", vm_id, msg)
-    return jsonify({"status": "success", "message": msg})
+    return jsonify({"status": "success" if ok else "error",
+                    "message": msg}), (200 if ok else 500)
 
 
 @app.route("/api/vm/<vm_id>/sleep", methods=["POST"])
@@ -131,9 +136,13 @@ def api_vm_sleep(vm_id):
         return jsonify({"error": "VM 不存在"}), 404
     uri = config.get_config()["libvirt_uri"]
     mode = vm.get("suspend_mode", "suspend")
-    msg = sleep_vm(vm, uri)
-    logs.add_log("sleep_manual", vm_id, f"Web 页面手动挂起 → {mode}")
-    return jsonify({"status": "success", "message": msg})
+    ok, msg = sleep_vm(vm, uri)
+    if ok:
+        logs.add_log("sleep_manual", vm_id, f"Web 页面手动挂起 → {mode}")
+    else:
+        logs.add_log("sleep_manual", vm_id, f"Web 页面手动挂起失败: {msg}")
+    return jsonify({"status": "success" if ok else "error",
+                    "message": msg}), (200 if ok else 500)
 
 
 # --- 日志 API ---
@@ -142,7 +151,26 @@ def api_vm_sleep(vm_id):
 @requires_auth
 def api_logs():
     limit = request.args.get("limit", 100, type=int)
-    return jsonify(logs.get_logs(limit))
+    vm_id = (request.args.get("vm_id") or "").strip()
+    ip = (request.args.get("ip") or "").strip()
+    log_type = (request.args.get("type") or "").strip()
+    category = (request.args.get("category") or "all").strip().lower()
+    keyword = (request.args.get("keyword") or "").strip()
+    items = logs.get_logs(limit=limit, vm_id=vm_id, ip=ip,
+                          log_type=log_type, category=category,
+                          keyword=keyword)
+    return jsonify({
+        "items": items,
+        "filters": {
+            "limit": limit,
+            "vm_id": vm_id,
+            "ip": ip,
+            "type": log_type,
+            "category": category,
+            "keyword": keyword,
+        },
+        "count": len(items),
+    })
 
 
 @app.route("/api/security/runtime", methods=["GET"])
@@ -159,13 +187,13 @@ def api_security_ip_action():
     ip = (data.get("ip") or "").strip()
     if action == "clear_all":
         security.clear_all_states()
-        logs.add_log("security_clear", "-", "已清空全部安全运行状态")
+        logs.add_log("security_clear", "-", "已清空全部安全运行状态", action="clear_all")
         return jsonify({"status": "success"})
     if not ip:
         return jsonify({"status": "error", "message": "缺少 IP"}), 400
     if action == "clear":
         security.clear_ip_state(ip)
-        logs.add_log("security_clear", "-", f"已清除 IP {ip} 的安全状态")
+        logs.add_log("security_clear", "-", f"已清除 IP {ip} 的安全状态", ip=ip, action="clear")
         return jsonify({"status": "success"})
     return jsonify({"status": "error", "message": "未知操作"}), 400
 
@@ -175,6 +203,14 @@ def api_security_ip_action():
 @app.route("/sleep", methods=["GET", "POST"])
 def endpoint_sleep():
     cfg = config.get_config()
+    token = cfg.get("sleep_token") or ""
+    provided = request.args.get("token", "")
+    if token and not hmac.compare_digest(provided, token):
+        vm_arg = (request.args.get("vm") or "-").strip() or "-"
+        logs.add_log("sleep_denied", vm_arg,
+                     "/sleep 鉴权失败（token 无效）",
+                     ip=request.remote_addr)
+        return "Forbidden", 403
     uri = cfg["libvirt_uri"]
     vm_id = request.args.get("vm")
     vms = cfg.get("vms", [])
@@ -186,8 +222,11 @@ def endpoint_sleep():
         vm = vms[0]
     else:
         return "No VM configured", 404
-    msg = sleep_vm(vm, uri)
     mode = vm.get("suspend_mode", "suspend")
+    ok, msg = sleep_vm(vm, uri)
+    if not ok:
+        logs.add_log("sleep_schedule", vm["id"], f"Windows 计划任务挂起失败: {msg}")
+        return f"Error: {msg}", 500
     logs.add_log("sleep_schedule", vm["id"], f"Windows 计划任务触发挂起 → {mode}")
     return f"OK: {msg}"
 
@@ -220,6 +259,7 @@ def api_set_config():
 @requires_auth
 def api_reset_config():
     new_cfg = config.reset_config()
+    sync_listeners()
     return jsonify({"status": "success",
                     "config": runtime_config(new_cfg, request)})
 
@@ -330,9 +370,12 @@ def _gen_bat(vm, include_sleep=True):
     time_sync_block = _xml_block(
         "RdpBuddy_TimeSync.xml", "RemoteConnect", "w32tm.exe", "/resync",
     )
-    sleep_url = f"http://{host}/sleep?vm={vm_id}"
+    sleep_url = f"http://{host}/sleep?vm={vm_id}&token={cfg.get('sleep_token', '')}"
+    # '&' must be XML-escaped inside the task XML; Task Scheduler decodes it
+    # back when passing arguments to curl.exe (no cmd shell at runtime).
+    sleep_args = f"-m 5 {sleep_url}".replace("&", "&amp;")
     sleep_block = _xml_block(
-        "RdpBuddy_Sleep.xml", "RemoteDisconnect", "curl.exe", f"-m 5 {sleep_url}",
+        "RdpBuddy_Sleep.xml", "RemoteDisconnect", "curl.exe", sleep_args,
     )
 
     # Conditional sleep section
@@ -440,6 +483,8 @@ def api_vm_script(vm_id):
 if __name__ == "__main__":
     config.load_config()
     logs.load_logs()
+    ensure_connection_trace_file()
+    write_trace_marker("trace_boot", message="app_started")
     cfg = config.get_config()
 
     # RDP 代理
@@ -453,6 +498,8 @@ if __name__ == "__main__":
         while True:
             time.sleep(600)
             logs.trim_log_file()
+            ensure_connection_trace_file()
+            trim_connection_trace_file()
     threading.Thread(target=log_maintenance, daemon=True).start()
 
     # Web

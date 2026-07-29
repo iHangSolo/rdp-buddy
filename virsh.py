@@ -212,23 +212,40 @@ def get_vm_state(vm):
     return virsh_cmd(uri, f"domstate {vm['name']}")
 
 
+def _is_error(result):
+    """virsh_cmd 失败时返回 'Error: ...' 字符串"""
+    return isinstance(result, str) and result.startswith("Error:")
+
+
 def wake_vm(vm, uri):
-    state = virsh_cmd(uri, f"domstate {vm['name']}").lower()
+    """返回 (ok, message)：virsh 执行失败时 ok=False"""
+    raw_state = virsh_cmd(uri, f"domstate {vm['name']}")
+    if _is_error(raw_state):
+        return False, f"VM '{vm['id']}' 状态查询失败: {raw_state}"
+    state = raw_state.lower()
     if "paused" in state:
-        virsh_cmd(uri, f"resume {vm['name']}")
+        result = virsh_cmd(uri, f"resume {vm['name']}")
+        if _is_error(result):
+            return False, f"VM '{vm['id']}' 恢复失败: {result}"
         time.sleep(2)
-        return f"VM '{vm['id']}' 已恢复 (Resume)"
+        return True, f"VM '{vm['id']}' 已恢复 (Resume)"
     elif "shut off" in state or "saved" in state:
-        virsh_cmd(uri, f"start {vm['name']}")
+        result = virsh_cmd(uri, f"start {vm['name']}")
+        if _is_error(result):
+            return False, f"VM '{vm['id']}' 启动失败: {result}"
         time.sleep(5)
-        return f"VM '{vm['id']}' 已启动 (Start)"
-    return f"VM '{vm['id']}' 状态: {state}，无需操作"
+        return True, f"VM '{vm['id']}' 已启动 (Start)"
+    return True, f"VM '{vm['id']}' 状态: {state}，无需操作"
 
 
 def sleep_vm(vm, uri):
+    """返回 (ok, message)：virsh 执行失败时 ok=False"""
     if vm["suspend_mode"] == "managedsave":
-        virsh_cmd(uri, f"managedsave {vm['name']}")
-        return f"VM '{vm['id']}' 已 managedsave"
-    else:
-        virsh_cmd(uri, f"suspend {vm['name']}")
-        return f"VM '{vm['id']}' 已 suspend"
+        result = virsh_cmd(uri, f"managedsave {vm['name']}")
+        if _is_error(result):
+            return False, f"VM '{vm['id']}' managedsave 失败: {result}"
+        return True, f"VM '{vm['id']}' 已 managedsave"
+    result = virsh_cmd(uri, f"suspend {vm['name']}")
+    if _is_error(result):
+        return False, f"VM '{vm['id']}' suspend 失败: {result}"
+    return True, f"VM '{vm['id']}' 已 suspend"

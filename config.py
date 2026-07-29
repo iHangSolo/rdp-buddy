@@ -4,30 +4,19 @@ import copy
 import os
 import json
 import re
+import secrets
 import threading
 
 CONFIG_PATH = os.getenv("CONFIG_PATH", "/app/data/config.json")
 
 DEFAULT_SECURITY = {
     "enabled": True,
-    "scores": {
-        "short_disconnect_no_basic": {"enabled": True, "max_seconds": 3, "delta": 1},
-        "basic_disconnect": {"enabled": True, "max_seconds": 10, "delta": 3},
-        "wake_disconnect": {"enabled": True, "max_seconds": 20, "delta": 4},
-        "repeat_attempt": {"enabled": True, "window_minutes": 10, "delta": 2},
-        "stable_session": {"enabled": True, "min_seconds": 120, "delta": -10},
-        "decay": {"enabled": True, "interval_minutes": 10, "delta": -1},
-    },
-    "thresholds": {
-        "wake_block": 8,
-        "temp_ban": 14,
-        "long_ban": 20,
-    },
-    "durations": {
-        "wake_block_minutes": 30,
-        "temp_ban_minutes": 30,
-        "long_ban_minutes": 360,
-    },
+    "auth_phase_max_s2c_bytes": 32768,
+    "desktop_success_min_s2c_bytes": 262144,
+    "pending_grace_seconds": 45,
+    "failed_auth_window_minutes": 5,
+    "failed_auth_ban_threshold": 3,
+    "ban_minutes": 60,
     "whitelist": [],
 }
 
@@ -55,10 +44,11 @@ DEFAULT_CONFIG = {
     "web_host": "",
     "web_username": "",
     "web_password": "",
+    "sleep_token": "",
     "poll_interval": 4,
     "debug": False,
     "security": DEFAULT_SECURITY,
-    "config_version": 3,
+    "config_version": 5,
 }
 
 VM_FIELDS = {"id", "name", "ip", "vm_port", "rdp_port",
@@ -103,6 +93,10 @@ def load_config():
     except Exception as e:
         print(f"[Config] 加载失败: {e}，使用默认配置")
         _cfg = copy.deepcopy(DEFAULT_CONFIG)
+
+    if not _cfg.get("sleep_token"):
+        _cfg["sleep_token"] = secrets.token_urlsafe(32)
+        save_config()
 
     _apply_env_overrides()
 
@@ -210,6 +204,8 @@ def sanitize_config(cfg):
     c = dict(cfg)
     if c.get("web_password"):
         c["web_password"] = "********"
+    if c.get("sleep_token"):
+        c["sleep_token"] = "********"
     for vm in c.get("vms", []):
         vm.pop("_", None)
     return c
@@ -246,20 +242,34 @@ def _normalize_security_config(val):
     default = DEFAULT_SECURITY
     if not isinstance(val, dict):
         val = {}
-    scores = val.get("scores", {}) if isinstance(val.get("scores"), dict) else {}
-    thresholds = val.get("thresholds", {}) if isinstance(val.get("thresholds"), dict) else {}
-    durations = val.get("durations", {}) if isinstance(val.get("durations"), dict) else {}
+
     whitelist = val.get("whitelist", [])
     if not isinstance(whitelist, list):
         whitelist = []
 
-    def _score_rule(name, int_fields):
-        raw = scores.get(name, {}) if isinstance(scores.get(name), dict) else {}
-        base = default["scores"][name]
-        clean = {"enabled": _coerce(True, raw.get("enabled", base["enabled"]))}
-        for field in int_fields:
-            clean[field] = _coerce(base[field], raw.get(field, base[field]))
-        return clean
+    # 兼容旧版评分模型配置，尽量迁移为新的认证失败状态机阈值。
+    scores = val.get("scores", {}) if isinstance(val.get("scores"), dict) else {}
+    durations = val.get("durations", {}) if isinstance(val.get("durations"), dict) else {}
+
+    auth_phase_max = val.get("auth_phase_max_s2c_bytes")
+    desktop_success_min = val.get("desktop_success_min_s2c_bytes")
+    pending_grace = val.get("pending_grace_seconds")
+    failed_window = val.get("failed_auth_window_minutes")
+    failed_threshold = val.get("failed_auth_ban_threshold")
+    ban_minutes = val.get("ban_minutes")
+
+    if auth_phase_max is None:
+        auth_phase_max = 32768
+    if desktop_success_min is None:
+        desktop_success_min = 262144
+    if pending_grace is None:
+        pending_grace = 45
+    if failed_window is None:
+        failed_window = scores.get("repeat_attempt", {}).get("window_minutes", default["failed_auth_window_minutes"])
+    if failed_threshold is None:
+        failed_threshold = default["failed_auth_ban_threshold"]
+    if ban_minutes is None:
+        ban_minutes = durations.get("temp_ban_minutes", default["ban_minutes"])
 
     cleaned_whitelist = []
     seen = set()
@@ -272,24 +282,12 @@ def _normalize_security_config(val):
 
     return {
         "enabled": _coerce(True, val.get("enabled", default["enabled"])),
-        "scores": {
-            "short_disconnect_no_basic": _score_rule("short_disconnect_no_basic", ("max_seconds", "delta")),
-            "basic_disconnect": _score_rule("basic_disconnect", ("max_seconds", "delta")),
-            "wake_disconnect": _score_rule("wake_disconnect", ("max_seconds", "delta")),
-            "repeat_attempt": _score_rule("repeat_attempt", ("window_minutes", "delta")),
-            "stable_session": _score_rule("stable_session", ("min_seconds", "delta")),
-            "decay": _score_rule("decay", ("interval_minutes", "delta")),
-        },
-        "thresholds": {
-            "wake_block": _coerce(default["thresholds"]["wake_block"], thresholds.get("wake_block", default["thresholds"]["wake_block"])),
-            "temp_ban": _coerce(default["thresholds"]["temp_ban"], thresholds.get("temp_ban", default["thresholds"]["temp_ban"])),
-            "long_ban": _coerce(default["thresholds"]["long_ban"], thresholds.get("long_ban", default["thresholds"]["long_ban"])),
-        },
-        "durations": {
-            "wake_block_minutes": _coerce(default["durations"]["wake_block_minutes"], durations.get("wake_block_minutes", default["durations"]["wake_block_minutes"])),
-            "temp_ban_minutes": _coerce(default["durations"]["temp_ban_minutes"], durations.get("temp_ban_minutes", default["durations"]["temp_ban_minutes"])),
-            "long_ban_minutes": _coerce(default["durations"]["long_ban_minutes"], durations.get("long_ban_minutes", default["durations"]["long_ban_minutes"])),
-        },
+        "auth_phase_max_s2c_bytes": max(1024, _coerce(default["auth_phase_max_s2c_bytes"], auth_phase_max)),
+        "desktop_success_min_s2c_bytes": max(65536, _coerce(default["desktop_success_min_s2c_bytes"], desktop_success_min)),
+        "pending_grace_seconds": max(5, _coerce(default["pending_grace_seconds"], pending_grace)),
+        "failed_auth_window_minutes": max(1, _coerce(default["failed_auth_window_minutes"], failed_window)),
+        "failed_auth_ban_threshold": max(1, _coerce(default["failed_auth_ban_threshold"], failed_threshold)),
+        "ban_minutes": max(1, _coerce(default["ban_minutes"], ban_minutes)),
         "whitelist": cleaned_whitelist,
     }
 
@@ -322,7 +320,7 @@ def _migrate_v1(old):
         "poll_interval": old.get("poll_interval", 4),
         "debug": old.get("debug", False),
         "security": _normalize_security_config(old.get("security")),
-        "config_version": 3,
+        "config_version": 5,
     }
 
 
