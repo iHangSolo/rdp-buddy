@@ -10,3 +10,4 @@ __pycache__/
 # 打包文件不入库
 rdp-buddy.zip
 *.zip
+img_tool_cli.code-workspace

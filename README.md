@@ -78,7 +78,7 @@ flowchart LR
 - 一台运行 **libvirt/KVM** 的 Linux 宿主机（虚拟机用 `virsh` 可管理）
 - Docker + Docker Compose
 
-### 部署
+### 源码构建
 
 ```bash
 git clone https://github.com/iHangSolo/rdp-buddy.git
@@ -86,26 +86,55 @@ cd rdp-buddy
 docker compose up -d --build
 ```
 
-compose 配置的关键点（按需修改 `docker-compose.yml`）：
+compose 配置（按需修改 `docker-compose.yml`）：
 
 ```yaml
 services:
   rdp-buddy:
     build: .
-    network_mode: "host"          # 必须：RDP 代理端口由用户自定义，无法预先映射
+    network_mode: "host"          
     environment:
       - TZ=Asia/Shanghai
-      - WEB_PORT=9090             # Web 控制台端口（优先于 config.json）
+      - WEB_PORT=9090             # Web 控制台端口
     volumes:
-      - /var/run/libvirt/libvirt-sock:/var/run/libvirt/libvirt-sock   # 控制宿主机 VM
-      - ./data:/app/data          # 配置 / 日志 / 连接追踪持久化
+      - /var/run/libvirt/libvirt-sock:/var/run/libvirt/libvirt-sock   # 配置宿主机libvirt-sock
+      - ./data:/app/data          # 持久化:配置/日志/连接追踪持久化
     restart: unless-stopped
 ```
+
+### 从 Docker Hub 镜像部署（推荐，无需本地构建）
+
+镜像已发布到 Docker Hub：[`yuhang1/rdp-buddy`](https://hub.docker.com/r/yuhang1/rdp-buddy)，支持 `linux/amd64` + `linux/arm64` 多架构，宿主机执行 `docker pull` 会自动选对的。
+
+不想 `git clone` + 本地构建，直接拉镜像起容器即可。把下面内容存成 `docker-compose.yml`：
+
+```yaml
+services:
+  rdp-buddy:
+    image: yuhang1/rdp-buddy:latest   
+    container_name: rdp-buddy
+    network_mode: "host"               
+    environment:
+      - TZ=Asia/Shanghai
+      - WEB_PORT=9090                 # Web 控制台端口（优先于 config.json）
+    volumes:
+      - /var/run/libvirt/libvirt-sock:/var/run/libvirt/libvirt-sock   # 配置宿主机libvirt-sock
+      - ./data:/app/data              # 持久化:配置/日志/连接追踪持久化
+    restart: unless-stopped
+```
+
+然后在同目录执行：
+
+```bash
+docker compose up -d
+```
+
+> 仓库内也附了示例 [`docker-compose.hub.yml`](docker-compose.hub.yml)
 
 ### 初次配置
 
 1. 打开 Web 控制台 `http://<宿主机IP>:9090`
-2. **系统设置** → 先设置 `web_username` / `web_password`（默认无鉴权，暴露网络前务必设置）
+2. **系统设置** → 先设置 `web_username` / `web_password`（默认无鉴权，务必设置）
 3. 添加虚拟机：填名称、IP、代理端口，或在「虚拟机配置」页直接从 libvirt 域列表选择
 4. 在 VM 卡片上点「下载脚本」，把 `.bat` 拷贝进 Windows 虚拟机，**右键以管理员身份运行**
 5. 完成。平时 VM 挂起，`mstsc` 连代理端口自动唤醒；断开即挂起（或等空闲超时）

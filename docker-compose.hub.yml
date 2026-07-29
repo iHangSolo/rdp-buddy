@@ -1,0 +1,19 @@
+version: '3.8'
+
+services:
+  rdp-buddy:
+    image: yuhang1/rdp-buddy:latest
+    container_name: rdp-buddy
+    network_mode: "host"
+    environment:
+      - TZ=Asia/Shanghai
+      - WEB_PORT=9090
+      - TRACE_PATH=/app/data/connection_traces.jsonl
+      - INITIAL_PAYLOAD_FIRST_TIMEOUT=2
+      - INITIAL_PAYLOAD_LINGER_TIMEOUT=30
+    volumes:
+      # 挂载 libvirt 套接字（控制宿主机虚拟机）
+      - /var/run/libvirt/libvirt-sock:/var/run/libvirt/libvirt-sock
+      # 挂载数据目录，配置文件自动创建在此
+      - /vol3/1000/Docker/appdata/rdp-buddy:/app/data
+    restart: unless-stopped
