@@ -2,8 +2,27 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const { pathToFileURL } = require("node:url");
 
-const utils = require(path.join(__dirname, "..", "static", "utils.js"));
+const root = path.join(__dirname, "..");
+const utils = require(path.join(root, "static", "utils.js"));
+
+function walkJsFiles(dir) {
+    const out = [];
+    if (!fs.existsSync(dir)) return out;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) out.push(...walkJsFiles(full));
+        else if (entry.isFile() && entry.name.endsWith(".js")) out.push(full);
+    }
+    return out;
+}
+
+const moduleFiles = walkJsFiles(path.join(root, "static", "js"));
+const moduleSources = moduleFiles.map(file => fs.readFileSync(file, "utf8"));
+const html = fs.readFileSync(path.join(root, "templates", "index.html"), "utf8");
+const utilsSource = fs.readFileSync(path.join(root, "static", "utils.js"), "utf8");
 
 test("escHtml escapes HTML attribute and text special characters", () => {
     assert.equal(
@@ -41,12 +60,128 @@ test("buildQuery omits empty values and encodes parameters", () => {
     );
 });
 
-test("templates and app.js contain no inline event handlers or tailwind dependency", () => {
-    const root = path.join(__dirname, "..");
-    const appJs = fs.readFileSync(path.join(root, "static", "app.js"), "utf8");
-    const html = fs.readFileSync(path.join(root, "templates", "index.html"), "utf8");
-    assert.equal(/\son[a-z]+=/.test(appJs), false);
-    assert.equal(/\son[a-z]+=/.test(html), false);
+test("utils has no dead parseStrictInt alias", () => {
+    assert.equal(Object.prototype.hasOwnProperty.call(utils, "parseStrictInt"), false);
+    assert.equal(/\bparseStrictInt\b/.test(utilsSource), false);
+});
+
+test("templates and frontend modules contain no inline event handlers or tailwind dependency", () => {
+    const sources = [utilsSource, ...moduleSources, html];
+    for (const source of sources) {
+        assert.equal(/\son[a-z]+=/.test(source), false);
+    }
     assert.equal(/tailwindcss\.js/.test(html), false);
     assert.equal(fs.existsSync(path.join(root, "static", "vendor", "tailwindcss.js")), false);
+    for (const source of moduleSources) {
+        assert.equal(/tailwindcss\.js/.test(source), false);
+    }
+});
+
+test("legacy app.js is removed and index.html loads native ES modules after utils", () => {
+    assert.equal(fs.existsSync(path.join(root, "static", "app.js")), false);
+    assert.equal(/\/static\/app\.js/.test(html), false);
+    assert.match(
+        html,
+        /<script src="\/static\/utils\.js"><\/script>\s*<script type="module" src="\/static\/js\/main\.js"><\/script>/
+    );
+    const expected = [
+        "main.js",
+        "state.js",
+        "api.js",
+        "logs_view.js",
+        "pages/overview.js",
+        "pages/vms.js",
+        "pages/security.js",
+        "pages/logs.js",
+        "pages/system.js",
+    ];
+    for (const rel of expected) {
+        assert.equal(fs.existsSync(path.join(root, "static", "js", rel)), true, `missing static/js/${rel}`);
+    }
+});
+
+test("frontend modules avoid legacy globals and dead security log types", () => {
+    const combined = moduleSources.join("\n");
+    assert.equal(/\bwindow\.[A-Za-z_$][\w$]*\s*=/.test(combined), false);
+    assert.equal(/\bwindow\.(?:toggleTheme|setPage|selectVm|saveConfig|resetConfig)\b/.test(combined), false);
+    assert.equal(/security_score/.test(combined), false);
+    assert.equal(/security_wake_block/.test(combined), false);
+    assert.equal(/collectSecurityFormData/.test(combined), false);
+});
+
+test("createLatestRequest cancels stale requests and tracks latest tokens", async () => {
+    const api = await import(pathToFileURL(path.join(root, "static", "js", "api.js")).href);
+    const requests = api.createLatestRequest();
+    const first = requests.next();
+    assert.equal(first.signal.aborted, false);
+    assert.equal(requests.isLatest(first.token), true);
+    assert.equal(requests.isLatest(first), true);
+
+    const second = requests.next();
+    assert.equal(first.signal.aborted, true);
+    assert.equal(requests.isLatest(first.token), false);
+    assert.equal(requests.isLatest(second.token), true);
+
+    requests.abort();
+    assert.equal(second.signal.aborted, true);
+    assert.equal(requests.isLatest(second.token), false);
+});
+
+test("all static/js modules pass Node ES module syntax check", () => {
+    assert.ok(moduleFiles.length >= 9, "expected split frontend modules");
+    for (const file of moduleFiles) {
+        const result = spawnSync(process.execPath, ["--check", "--input-type=module"], {
+            input: fs.readFileSync(file, "utf8"),
+            encoding: "utf8",
+        });
+        assert.equal(result.status, 0, `${path.relative(root, file)} syntax error: ${result.stderr}`);
+    }
+});
+
+test("index.html poll interval enforces backend min/max range", () => {
+    const match = html.match(/<input[^>]*id="s-poll-interval"[^>]*>/);
+    assert.ok(match, "index.html missing #s-poll-interval input");
+    assert.match(match[0], /\bmin="1"/);
+    assert.match(match[0], /\bmax="3600"/);
+});
+
+test("main.js setPage preserves VM drafts when leaving vms page", () => {
+    const mainSource = fs.readFileSync(path.join(root, "static", "js", "main.js"), "utf8");
+    const setPageMatch = mainSource.match(/function setPage\(page\) \{([\s\S]*?)\n\}\n/);
+    assert.ok(setPageMatch, "main.js missing setPage");
+    assert.match(setPageMatch[1], /applyVmFormData\(\)/);
+    assert.doesNotMatch(setPageMatch[1], /resetVmDrafts\(/);
+});
+
+test("index.html contains core DOM IDs referenced by frontend modules", () => {
+    const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]));
+    const coreIds = [
+        "page-title",
+        "vm-tabs",
+        "toast",
+        "toast-msg",
+        "overview-risk-list",
+        "overview-vm-log-list",
+        "overview-security-log-list",
+        "vm-list",
+        "vm-list-empty",
+        "security-selected-ip",
+        "security-ip-list",
+        "security-ip-log-container",
+        "log-container",
+        "log-error",
+        "s-poll-interval",
+    ];
+    for (const id of coreIds) {
+        assert.equal(htmlIds.has(id), true, `index.html missing #${id}`);
+    }
+
+    const idCallPattern = /\b(?:el|setTextById|setErrorText|setToggle|getToggle)\(\s*["'`]([^"'`]+)["'`]/g;
+    for (const file of moduleFiles) {
+        const source = fs.readFileSync(file, "utf8");
+        for (const match of source.matchAll(idCallPattern)) {
+            const id = match[1];
+            assert.equal(htmlIds.has(id), true, `${path.relative(root, file)} references missing #${id}`);
+        }
+    }
 });

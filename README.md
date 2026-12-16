@@ -216,21 +216,27 @@ docker compose up -d
 ## 项目结构
 
 ```
-├── app.py                 # Flask 入口：路由、Basic Auth、BAT 脚本生成
-├── proxy.py               # RDP 代理：多 VM 监听、协议过滤、流量转发、空闲检测
+├── app.py                 # Flask 入口：路由、Basic Auth、同源校验、维护循环
+├── proxy.py               # RDP 代理：多 VM 监听、会话编排、流量转发、空闲检测
+├── vm_runtime.py          # VM 运行时状态：活跃连接、连接槽位、唤醒锁、实时流量
 ├── security.py            # 安全状态机：认证成败判定、失败计数、IP 封禁
 ├── virsh.py               # virsh 封装：唤醒/挂起/域信息查询
 ├── config.py              # 配置加载/校验/迁移/环境变量覆盖
 ├── logs.py                # JSONL 日志持久化与筛选
 ├── connection_traces.py   # 每连接一条的结构化追踪日志
-├── templates/index.html   # Web 控制台（单页）
-├── static/app.js          # 前端逻辑
-├── static/utils.js        # 前端安全转义/端口分配等公共工具
+├── rdp_protocol.py        # 无状态 RDP 协议校验（TPKT / X.224 / Negotiation）
+├── bat_generator.py       # Windows 客户端 .bat 计划任务脚本生成器
+├── storage.py             # 原子文件写入、JSONL 存储与环境变量解析
+├── templates/index.html   # Web 控制台（单页入口）
+├── static/styles.css      # 控制台样式表
+├── static/utils.js        # 前端安全转义/格式化等公共工具
+├── static/js/             # 零构建 ES 模块前端（state/api/main 与各页面）
 ├── requirements.txt       # Python 依赖（Flask 版本锁定）
 ├── tests/                 # 离线单元测试（后端 + 前端工具）
 ├── .github/workflows/     # CI 与 Docker Hub 自动构建发布
 ├── Dockerfile
-└── docker-compose.yml
+├── docker-compose.yml
+└── docker-compose.hub.yml
 ```
 
 ## 注意事项

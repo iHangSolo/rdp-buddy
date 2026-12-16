@@ -2,17 +2,18 @@
 """日志系统：JSON Lines 文件持久化 + 内存缓存 + 基础筛选"""
 import json
 import os
-import tempfile
 import threading
 import time
 from collections import deque
 
+import storage
+
 LOG_PATH = os.getenv("LOG_PATH", "/app/data/logs.jsonl")
 LOG_MAX_LINES = 5000
-LOG_CACHE_SIZE = LOG_MAX_LINES
 
 _lock = threading.RLock()
 _buffer = deque(maxlen=LOG_MAX_LINES)
+_store = storage.JsonlStore(lambda: LOG_PATH, prefix=".logs.", lock=_lock)
 
 _SECURITY_TYPES = {
     "security_pending",
@@ -20,8 +21,6 @@ _SECURITY_TYPES = {
     "security_success",
     "security_ban",
     "security_clear",
-    "security_score",
-    "security_wake_block",
     "rdp_reject",
     "sleep_denied",
 }
@@ -45,19 +44,6 @@ def _parse_ts(text):
         return int(time.time())
 
 
-def _sanitize_field(value, max_length=128):
-    text = str(value if value is not None else "")
-    chars = []
-    for ch in text:
-        if ch == "\x00":
-            continue
-        if ch in "\r\n" or ord(ch) < 32 or ord(ch) == 127:
-            chars.append(" ")
-        else:
-            chars.append(ch)
-    return "".join(chars).strip()[:max_length]
-
-
 def _normalize_entry(entry):
     if not isinstance(entry, dict):
         return None
@@ -69,14 +55,14 @@ def _normalize_entry(entry):
     except (TypeError, ValueError):
         normalized["ts"] = _parse_ts(normalized["time"])
     normalized["type"] = str(normalized.get("type") or "event")
-    normalized["vm_id"] = _sanitize_field(normalized.get("vm_id")) or "-"
+    normalized["vm_id"] = storage.sanitize_single_line(normalized.get("vm_id")) or "-"
     normalized["message"] = str(normalized.get("message") or "").replace("\x00", "")
     meta = normalized.get("meta")
     if not isinstance(meta, dict):
         meta = {}
     normalized["meta"] = meta
     raw_ip = normalized.get("ip") or meta.get("ip") or ""
-    normalized["ip"] = _sanitize_field(raw_ip)
+    normalized["ip"] = storage.sanitize_single_line(raw_ip)
     normalized["category"] = str(normalized.get("category") or _infer_category(normalized["type"]))
     return normalized
 
@@ -99,11 +85,7 @@ def add_log(log_type, vm_id, message, **meta):
     with _lock:
         _buffer.append(entry)
         try:
-            d = os.path.dirname(LOG_PATH)
-            if d:
-                os.makedirs(d, exist_ok=True)
-            with open(LOG_PATH, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            _store.append(entry, recover_missing=True)
         except Exception:
             pass
     return entry
@@ -163,7 +145,6 @@ def get_logs(limit=100, vm_id=None, ip=None, log_type=None, category=None, keywo
     return list(reversed(filtered))
 
 
-
 def load_logs():
     """启动时从文件读取历史日志到内存缓存"""
     with _lock:
@@ -191,35 +172,7 @@ def load_logs():
 def trim_log_file():
     """超过最大行数时截断，保留后半部分"""
     with _lock:
-        tmp_path = None
-        fd = None
         try:
-            if not os.path.exists(LOG_PATH):
-                return
-            with open(LOG_PATH, "r", encoding="utf-8") as f:
-                lines = f.readlines()
-            if len(lines) <= LOG_MAX_LINES:
-                return
-            directory = os.path.dirname(os.path.abspath(LOG_PATH))
-            os.makedirs(directory, exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".logs.", suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as tmp:
-                fd = None
-                tmp.writelines(lines[-LOG_MAX_LINES:])
-                tmp.flush()
-                os.fsync(tmp.fileno())
-            os.replace(tmp_path, LOG_PATH)
-            tmp_path = None
+            _store.trim(LOG_MAX_LINES)
         except Exception:
             pass
-        finally:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            if tmp_path is not None:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass

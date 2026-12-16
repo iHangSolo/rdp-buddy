@@ -2,26 +2,29 @@
 """Flask 应用入口：路由注册 + 启动编排"""
 import hmac
 import os
-import re
 import socket
 import threading
 import time
 from functools import wraps
-from urllib.parse import quote, urlsplit
-from xml.sax.saxutils import escape as xml_escape
+from urllib.parse import urlsplit
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request
 
 import config
 import logs
 import security
-from connection_traces import trim_connection_trace_file, ensure_connection_trace_file, write_trace_marker
-from virsh import (virsh_cmd, wake_vm, sleep_vm, get_vm_state,
-                   list_domain_details)
-from proxy import (mark_activity, start_all_listeners, sync_listeners,
-                   idle_monitor_loop, has_active_connection,
-                   get_active_connection_count, get_last_activity,
-                   get_active_connection_since, get_vm_live_traffic)
+import virsh
+from bat_generator import generate_client_bat
+from connection_traces import (ensure_connection_trace_file,
+                               trim_connection_trace_file,
+                               write_trace_marker)
+from proxy import idle_monitor_loop, start_all_listeners, sync_listeners
+from storage import sanitize_single_line, strip_control_chars
+from virsh import get_vm_state, list_domain_details, sleep_vm, wake_vm
+from vm_runtime import (get_active_connection_count,
+                        get_active_connection_since, get_last_activity,
+                        get_vm_live_traffic, has_active_connection,
+                        mark_activity)
 
 # ================= Flask 应用 =================
 app = Flask(__name__)
@@ -29,38 +32,6 @@ app = Flask(__name__)
 _HOST_IP_CACHE_TTL = 60.0
 _host_ip_cache = {"ip": None, "ts": 0.0}
 _host_ip_lock = threading.Lock()
-
-
-def _strip_control_chars(value):
-    if not isinstance(value, str):
-        return ""
-    return "".join(ch for ch in value if ord(ch) >= 32 and ord(ch) != 127)
-
-
-def _clean_log_text(value, max_len=64, fallback="-"):
-    if value is None:
-        text = ""
-    elif isinstance(value, str):
-        text = value
-    else:
-        text = str(value)
-    cleaned = _strip_control_chars(text).strip()
-    if len(cleaned) > max_len:
-        cleaned = cleaned[:max_len]
-    return cleaned or fallback
-
-
-def _sanitize_bat_value(value, max_len=128):
-    if value is None:
-        text = ""
-    elif isinstance(value, str):
-        text = value
-    else:
-        text = str(value)
-    cleaned = _strip_control_chars(text).strip()
-    if len(cleaned) > max_len:
-        cleaned = cleaned[:max_len]
-    return cleaned
 
 
 def _detect_host_ip():
@@ -94,7 +65,7 @@ def _detect_host_ip():
 
 
 def _host_header_port(host_header):
-    host = _strip_control_chars(host_header or "").strip()
+    host = strip_control_chars(host_header or "").strip()
     if not host:
         return None
     try:
@@ -105,7 +76,7 @@ def _host_header_port(host_header):
 
 
 def resolve_web_host(cfg, req=None):
-    configured = _strip_control_chars(cfg.get("web_host") or "").strip().rstrip("/")
+    configured = strip_control_chars(cfg.get("web_host") or "").strip().rstrip("/")
     if configured:
         return configured
     detected_ip = _detect_host_ip()
@@ -166,16 +137,25 @@ def requires_auth(f):
 
 
 def _origin_matches_request_host(value):
-    origin = _strip_control_chars(value).strip()
+    origin = strip_control_chars(value).strip()
     if not origin:
         return False
     try:
         parsed = urlsplit(origin)
+        origin_scheme = (parsed.scheme or "").lower()
         origin_host = (parsed.hostname or "").lower()
         origin_port = parsed.port
     except Exception:
         return False
-    req_host_raw = _strip_control_chars(getattr(request, "host", "") or "").strip()
+    if origin_scheme not in ("http", "https"):
+        return False
+    raw_host = None
+    headers = getattr(request, "headers", None)
+    if headers is not None:
+        raw_host = headers.get("Host")
+    if not raw_host:
+        raw_host = getattr(request, "host", "") or ""
+    req_host_raw = strip_control_chars(raw_host).strip()
     try:
         req_parsed = urlsplit("//" + req_host_raw)
         req_host = (req_parsed.hostname or "").lower()
@@ -184,12 +164,31 @@ def _origin_matches_request_host(value):
         return False
     if not origin_host or not req_host or origin_host != req_host:
         return False
-    if origin_port is None and req_port is None:
-        return True
-    if origin_port is not None and req_port is not None:
-        return origin_port == req_port
-    explicit_port = origin_port if origin_port is not None else req_port
-    return explicit_port in (80, 443)
+    request_scheme = str(getattr(request, "scheme", "") or "").lower()
+    if request_scheme == "https" and origin_scheme != "https":
+        return False
+    # 拒绝协议与端口典型混配：http://host:443 / https://host:80
+    if origin_port is not None and (
+        (origin_scheme == "http" and origin_port == 443)
+        or (origin_scheme == "https" and origin_port == 80)
+    ):
+        return False
+    origin_effective_port = origin_port
+    if origin_effective_port is None:
+        origin_effective_port = 443 if origin_scheme == "https" else 80
+    if req_port is None:
+        if request_scheme == "https":
+            return origin_scheme == "https" and origin_effective_port == 443
+        # 兼容 TLS 反代到后端 HTTP 且 Host 未带端口：http->80、https->443 均合法
+        return (
+            (origin_scheme == "http" and origin_effective_port == 80)
+            or (origin_scheme == "https" and origin_effective_port == 443)
+        )
+    if req_port == 80:
+        return origin_scheme == "http" and origin_effective_port == 80
+    if req_port == 443:
+        return origin_scheme == "https" and origin_effective_port == 443
+    return origin_effective_port == req_port
 
 
 def require_same_origin(f):
@@ -208,7 +207,8 @@ def require_same_origin(f):
 
 def _parse_json_object(allow_empty=True):
     content_type = request.headers.get("Content-Type", "")
-    if not isinstance(content_type, str) or not content_type.strip().lower().startswith("application/json"):
+    if (not isinstance(content_type, str)
+            or not content_type.strip().lower().startswith("application/json")):
         return None, (jsonify({"status": "error", "message": "Content-Type 必须为 application/json"}), 400)
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or (not allow_empty and not data):
@@ -217,26 +217,22 @@ def _parse_json_object(allow_empty=True):
 
 
 def _normalize_libvirt_uri(raw_uri, cfg):
-    uri = _strip_control_chars(raw_uri).strip() if isinstance(raw_uri, str) else ""
+    uri = strip_control_chars(raw_uri).strip() if isinstance(raw_uri, str) else ""
     if not uri:
         configured = cfg.get("libvirt_uri")
-        uri = _strip_control_chars(configured).strip() if isinstance(configured, str) else ""
+        uri = strip_control_chars(configured).strip() if isinstance(configured, str) else ""
     return uri or "qemu:///system"
 
 
 def _sanitize_ip_value(value):
     if not isinstance(value, str):
         return ""
-    cleaned = _strip_control_chars(value).strip()
+    cleaned = strip_control_chars(value).strip()
     if not cleaned or len(cleaned) > 64:
         return ""
     if any(ch.isspace() for ch in cleaned):
         return ""
     return cleaned
-
-
-def _is_virsh_error(result):
-    return not isinstance(result, str) or result.strip().startswith("Error:")
 
 
 # ================= Web 路由 =================
@@ -369,7 +365,7 @@ def endpoint_sleep():
     raw_token = cfg.get("sleep_token")
     token = raw_token.strip() if isinstance(raw_token, str) else ""
     provided = request.args.get("token", "") or ""
-    vm_arg = _clean_log_text(request.args.get("vm"), 64, fallback="-")
+    vm_arg = sanitize_single_line(request.args.get("vm"), 64, fallback="-")
     if not token:
         logs.add_log("sleep_denied", vm_arg,
                      "/sleep 鉴权失败（sleep_token 未配置）",
@@ -459,26 +455,11 @@ def api_test_virsh():
         vms = []
     if not isinstance(vms, list):
         return jsonify({"status": "error", "message": "vms 必须为列表"}), 400
-    results = []
     try:
-        out = virsh_cmd(test_uri, ["list", "--all"])
-        if _is_virsh_error(out):
-            return jsonify({"status": "error", "message": out})
-        results.append("libvirtd 连接成功")
-        for vm in vms:
-            if not isinstance(vm, dict):
-                continue
-            name = vm.get("name", "")
-            if not isinstance(name, str):
-                continue
-            name = name.strip()
-            if not name:
-                continue
-            state = virsh_cmd(test_uri, ["domstate", "--", name])
-            if _is_virsh_error(state):
-                return jsonify({"status": "error", "message": state})
-            results.append(f"VM '{vm.get('id', name)}' = {state}")
+        results = virsh.test_connection(test_uri, vms)
         return jsonify({"status": "success", "message": " | ".join(results)})
+    except virsh.VirshError as e:
+        return jsonify({"status": "error", "message": str(e)})
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)})
 
@@ -508,173 +489,6 @@ def api_list_domains():
 
 # ================= RDP Buddy 客户端脚本生成 =================
 
-def _gen_bat(vm, include_sleep=True):
-    """生成 Windows 客户端一键配置脚本 (.bat) — 全英文确保编码安全"""
-    cfg = config.get_config()
-    host = _sanitize_bat_value(
-        resolve_web_host(cfg, request).rstrip("/"), 255
-    )
-    vm_id = _sanitize_bat_value(vm.get("id", ""), 64) or "vm"
-    vm_name = _sanitize_bat_value(vm.get("name", ""), 128)
-    safe_file_id = re.sub(r"[^A-Za-z0-9_.-]", "", str(vm.get("id", "")))[:64] or "vm"
-
-    def _ex(line):
-        """Escape cmd special chars for echo inside parenthesized block.
-        Order: ^ first (the escape char itself), then the rest."""
-        r = line
-        r = r.replace("^", "^^")
-        r = r.replace("&", "^&")
-        r = r.replace("|", "^|")
-        r = r.replace("<", "^<")
-        r = r.replace(">", "^>")
-        r = r.replace("(", "^(")
-        r = r.replace(")", "^)")
-        r = r.replace("%", "%%")
-        return r
-
-    def _xml_block(filename, task_trigger, command, arguments):
-        """Generate a parenthesized echo block that writes valid UTF-16 XML.
-        All content must be ASCII-safe (no Chinese) to avoid CMD encoding issues."""
-        safe_command = xml_escape(command or "")
-        safe_arguments = xml_escape(arguments or "")
-        lines = [
-            '<?xml version="1.0" encoding="UTF-16"?>',
-            '<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
-            '<Triggers><SessionStateChangeTrigger><Enabled>true</Enabled>'
-            f'<StateChange>{task_trigger}</StateChange></SessionStateChangeTrigger></Triggers>',
-            '<Principals><Principal id="Author"><UserId>S-1-5-18</UserId>'
-            '<RunLevel>HighestAvailable</RunLevel></Principal></Principals>',
-            '<Settings>'
-            '<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>'
-            '<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>'
-            '<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>'
-            '<AllowHardTerminate>true</AllowHardTerminate>'
-            '<StartWhenAvailable>true</StartWhenAvailable>'
-            '<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>'
-            '<AllowStartOnDemand>true</AllowStartOnDemand>'
-            '<Enabled>true</Enabled>'
-            '<Hidden>false</Hidden>'
-            '<RunOnlyIfIdle>false</RunOnlyIfIdle>'
-            '<DisallowStartOnRemoteAppSession>false</DisallowStartOnRemoteAppSession>'
-            '<UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>'
-            '<WakeToRun>false</WakeToRun>'
-            '<ExecutionTimeLimit>PT72H</ExecutionTimeLimit>'
-            '<Priority>7</Priority>'
-            '</Settings>',
-            f'<Actions Context="Author"><Exec><Command>{safe_command}</Command>'
-            f'<Arguments>{safe_arguments}</Arguments></Exec></Actions>',
-            '</Task>',
-        ]
-        parts = [f'del "%TEMP%\\{filename}" >nul 2>&1', '(']
-        for line in lines:
-            parts.append(f'echo {_ex(line)}')
-        parts.append(f') > "%TEMP%\\{filename}"')
-        return "\n".join(parts)
-
-    # Build the two XML blocks
-    time_sync_block = _xml_block(
-        "RdpBuddy_TimeSync.xml", "RemoteConnect", "w32tm.exe", "/resync",
-    )
-    sleep_token = _sanitize_bat_value(cfg.get("sleep_token", ""), 256)
-    sleep_url = (f"http://{host}/sleep?vm={quote(vm_id, safe='')}"
-                 f"&token={quote(sleep_token, safe='')}")
-    # XML escaping happens in _xml_block before cmd echo escaping; Task
-    # Scheduler decodes it when passing arguments to curl.exe.
-    sleep_args = f"-m 5 {sleep_url}"
-    sleep_block = _xml_block(
-        "RdpBuddy_Sleep.xml", "RemoteDisconnect", "curl.exe", sleep_args,
-    )
-
-    # Conditional sleep section
-    steps = 3 if include_sleep else 2
-    if include_sleep:
-        sleep_section = f"""
-echo [{steps}/{steps}] Creating Sleep task...
-{sleep_block}
-schtasks /create /xml "%TEMP%\\RdpBuddy_Sleep.xml" /tn "RdpBuddy_Sleep" /f
-del "%TEMP%\\RdpBuddy_Sleep.xml" >nul 2>&1
-"""
-        sleep_note = '\necho   - RdpBuddy_Sleep     (sleep VM on RDP disconnect)'
-    else:
-        sleep_section = ""
-        sleep_note = ""
-
-    bat = f"""@echo off
-chcp 437 >nul
-
-:: ===================================================
-:: RDP Buddy - Client Setup Script
-:: Generated: {time.strftime("%Y-%m-%d %H:%M")}
-:: VM ID: {_ex(vm_id)}
-:: VM Name: {_ex(vm_name)}
-:: Host: {_ex(host)}
-:: ===================================================
-
-:: --- Admin check ---
->nul 2>&1 "%SYSTEMROOT%\\system32\\cacls.exe" "%SYSTEMROOT%\\system32\\config\\system"
-if '%errorlevel%' NEQ '0' (
-    echo ERROR: Please right-click and "Run as Administrator"!
-    pause
-    exit /b
-)
-
-echo.
-echo =============================================
-echo    RDP Buddy - Client Configuration Tool
-echo    VM: {_ex(vm_id)} @ {_ex(host)}
-echo =============================================
-echo.
-
-:: =============================================
-:: 1. NTP Time Sync
-:: =============================================
-echo [1/{steps}] Configuring NTP (Aliyun)...
-net stop w32time >nul 2>&1
-w32tm /unregister >nul 2>&1
-w32tm /register >nul 2>&1
-net start w32time >nul 2>&1
-w32tm /config /manualpeerlist:"ntp.aliyun.com,0x9" /syncfromflags:manual /update >nul 2>&1
-
-echo Disabling time correction limits...
-reg add "HKLM\\SYSTEM\\CurrentControlSet\\Services\\W32Time\\Config" /v MaxPosPhaseCorrection /t REG_DWORD /d 0xFFFFFFFF /f >nul
-reg add "HKLM\\SYSTEM\\CurrentControlSet\\Services\\W32Time\\Config" /v MaxNegPhaseCorrection /t REG_DWORD /d 0xFFFFFFFF /f >nul
-net stop w32time >nul 2>&1
-net start w32time >nul 2>&1
-w32tm /resync /rediscover
-
-:: =============================================
-:: 2. Create TimeSync Task (trigger: RDP connect)
-:: =============================================
-echo [2/{steps}] Creating TimeSync task...
-{time_sync_block}
-schtasks /create /xml "%TEMP%\\RdpBuddy_TimeSync.xml" /tn "RdpBuddy_TimeSync" /f
-del "%TEMP%\\RdpBuddy_TimeSync.xml" >nul 2>&1
-{sleep_section}
-:: =============================================
-:: Done
-:: =============================================
-echo.
-echo ===================================================
-echo Configuration complete!
-echo.
-echo VM: {_ex(vm_id)} ({_ex(vm_name)})
-echo Host: {_ex(host)}
-echo.
-echo Tasks created:
-echo   - RdpBuddy_TimeSync  (sync time on RDP connect){sleep_note}
-echo.
-echo Tip: Re-download this script if host address changes
-echo ===================================================
-pause
-"""
-    from flask import Response
-    return Response(
-        bat,
-        mimetype="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="RdpBuddy_{safe_file_id}.bat"'}
-    )
-
-
 @app.route("/api/vm/<vm_id>/script", methods=["GET"])
 @requires_auth
 def api_vm_script(vm_id):
@@ -682,10 +496,39 @@ def api_vm_script(vm_id):
     if not vm:
         return jsonify({"error": "VM 不存在"}), 404
     include_sleep = request.args.get("sleep", "1") != "0"
-    return _gen_bat(vm, include_sleep=include_sleep)
+    cfg = config.get_config()
+    host = resolve_web_host(cfg, request)
+    bat, filename = generate_client_bat(
+        vm,
+        host=host,
+        sleep_token=cfg.get("sleep_token", ""),
+        include_sleep=include_sleep,
+    )
+    return Response(
+        bat,
+        mimetype="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 # ================= 启动 =================
+
+def _maintenance_loop():
+    """每 10s 结算过期安全状态；每 600s 截断日志与连接追踪。"""
+    trim_ticks = 0
+    while True:
+        time.sleep(10)
+        try:
+            security.settle_expired()
+        except Exception:
+            pass
+        trim_ticks += 1
+        if trim_ticks >= 60:
+            trim_ticks = 0
+            logs.trim_log_file()
+            ensure_connection_trace_file()
+            trim_connection_trace_file()
+
 
 if __name__ == "__main__":
     config.load_config()
@@ -700,14 +543,8 @@ if __name__ == "__main__":
     # 空闲检测
     threading.Thread(target=idle_monitor_loop, daemon=True).start()
 
-    # 日志文件维护（每 10 分钟截断）
-    def log_maintenance():
-        while True:
-            time.sleep(600)
-            logs.trim_log_file()
-            ensure_connection_trace_file()
-            trim_connection_trace_file()
-    threading.Thread(target=log_maintenance, daemon=True).start()
+    # 安全状态结算 + 日志文件维护
+    threading.Thread(target=_maintenance_loop, daemon=True).start()
 
     # Web
     port = cfg["web_port"]

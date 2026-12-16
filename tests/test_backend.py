@@ -22,8 +22,11 @@ import config
 import connection_traces
 import logs
 import proxy
+import rdp_protocol
 import security
+import storage
 import virsh
+import vm_runtime
 
 
 class IsolatedTestCase(unittest.TestCase):
@@ -68,18 +71,7 @@ class IsolatedTestCase(unittest.TestCase):
 
     @staticmethod
     def _reset_proxy_globals():
-        proxy.last_activity.clear()
-        proxy._last_activity_mono.clear()
-        proxy._last_activity_wall_ref.clear()
-        with proxy._conn_lock:
-            proxy._active_conns.clear()
-        with proxy._traffic_lock:
-            proxy._vm_live_traffic.clear()
-        proxy._vm_last_observed_state.clear()
-        with proxy._connection_limit_lock:
-            proxy._proxy_connection_total = 0
-            proxy._vm_connection_counts.clear()
-            proxy._connection_limit_last_log.clear()
+        vm_runtime.reset_all_runtime()
 
     def load_default_config(self):
         config.load_config()
@@ -254,6 +246,92 @@ class LogsAndTraceTests(IsolatedTestCase):
         self.assertTrue(any(row.get("type") == "trace_file_created" for row in lines))
         self.assertTrue(any(row.get("type") == "trace_close" for row in lines))
 
+    def test_jsonl_store_path_switch_and_missing_file_recovery(self):
+        path_a = os.path.join(self.tmpdir, "store-a.jsonl")
+        path_b = os.path.join(self.tmpdir, "store-b.jsonl")
+        current = {"path": path_a}
+        store = storage.JsonlStore(
+            lambda: current["path"],
+            on_file_created=lambda path: {"type": "file_created", "path": path},
+        )
+        store.append({"message": "a"})
+        current["path"] = path_b
+        store.append({"message": "b"})
+        with open(path_b, encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f]
+        self.assertEqual([r["type"] for r in rows[:1]], ["file_created"])
+        self.assertTrue(rows[0]["path"] == path_b)
+        self.assertTrue(any(r.get("message") == "b" for r in rows))
+        os.unlink(path_b)
+        store.append({"message": "c"}, recover_missing=True)
+        with open(path_b, encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f]
+        self.assertTrue(any(r.get("message") == "c" for r in rows))
+
+    def test_add_log_recovers_deleted_file_and_follows_path_switch(self):
+        logs.add_log("rdp_connect", "vm1", "first")
+        os.unlink(self.log_path)
+        logs.add_log("rdp_connect", "vm1", "after-delete")
+        with open(self.log_path, encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f]
+        self.assertTrue(any(r.get("message") == "after-delete" for r in rows))
+
+        other_path = os.path.join(self.tmpdir, "logs-other.jsonl")
+        old_path = logs.LOG_PATH
+        old_size = os.path.getsize(self.log_path)
+        try:
+            logs.LOG_PATH = other_path
+            logs.add_log("rdp_connect", "vm2", "other-path")
+            self.assertTrue(os.path.exists(other_path))
+            with open(other_path, encoding="utf-8") as f:
+                other_rows = [json.loads(line) for line in f]
+            self.assertTrue(any(r.get("message") == "other-path" for r in other_rows))
+            self.assertEqual(os.path.getsize(self.log_path), old_size)
+        finally:
+            logs.LOG_PATH = old_path
+
+    def test_trace_emit_close_once_fallback_success_and_double_failure(self):
+        trace = connection_traces.ConnectionTrace(
+            "vm1", "1.2.3.4", "1.2.3.4:5000", conn_id="trace-fallback-ok"
+        )
+        calls = []
+
+        def fake_add(entry, raise_on_error=False):
+            calls.append((entry.get("type"), raise_on_error))
+            if entry.get("type") == "trace_close":
+                raise RuntimeError("main failed")
+            return entry
+
+        with mock.patch.object(
+            connection_traces, "add_connection_trace", side_effect=fake_add
+        ):
+            with self.assertRaisesRegex(RuntimeError, "main failed"):
+                trace.emit_close_once("test_close", {"stage": "proxied"})
+        self.assertEqual(
+            calls, [("trace_close", True), ("trace_close_fallback", True)]
+        )
+        self.assertTrue(trace._close_written)
+
+        trace2 = connection_traces.ConnectionTrace(
+            "vm1", "1.2.3.4", "1.2.3.4:5000", conn_id="trace-fallback-fail"
+        )
+        calls2 = []
+
+        def fake_fail(entry, raise_on_error=False):
+            calls2.append((entry.get("type"), raise_on_error))
+            if entry.get("type") == "trace_close":
+                raise RuntimeError("main failed")
+            raise RuntimeError("fallback failed")
+
+        with mock.patch.object(
+            connection_traces, "add_connection_trace", side_effect=fake_fail
+        ):
+            with self.assertRaisesRegex(RuntimeError, "main failed"):
+                trace2.emit_close_once("test_close", {"stage": "proxied"})
+        self.assertEqual(
+            calls2, [("trace_close", True), ("trace_close_fallback", True)]
+        )
+        self.assertFalse(trace2._close_written)
 
 class VirshTests(IsolatedTestCase):
     def test_exec_uses_argument_list_and_safe_separator(self):
@@ -381,8 +459,17 @@ class SecurityTests(IsolatedTestCase):
             security.record_connection_close("8.8.8.8", "vm1", pending_meta)
             with security._state_lock:
                 security._ip_states["8.8.8.8"]["vms"]["vm1"]["pending_auth"][0]["expires_at_mono"] = 0
-            snapshot = security.get_runtime_snapshot()
-        self.assertEqual(snapshot["summary"]["failed_auth_ips"], 1)
+            # 纯只读快照不得偷偷结算 pending 或写日志
+            before = security.get_runtime_snapshot()
+            self.assertEqual(before["summary"]["pending_ips"], 1)
+            self.assertEqual(before["summary"]["failed_auth_ips"], 0)
+            self.assertFalse(any(
+                i["type"] == "security_auth_fail" for i in logs.get_logs(limit=20)
+            ))
+            settled = security.settle_expired()
+            self.assertGreaterEqual(settled, 1)
+            after = security.get_runtime_snapshot()
+        self.assertEqual(after["summary"]["failed_auth_ips"], 1)
         items = logs.get_logs(limit=20)
         self.assertTrue(any(i["type"] == "security_auth_fail" for i in items))
 
@@ -397,9 +484,51 @@ class SecurityTests(IsolatedTestCase):
                 security._ip_states["8.8.8.8"]["vms"]["vm1"]["pending_auth"][0]["expires_at_mono"] = 0
         cfg_disabled = self._cfg(enabled=False)
         with mock.patch.object(security, "get_config", return_value=cfg_disabled):
+            self.assertEqual(security.settle_expired(), 0)
             snapshot = security.get_runtime_snapshot()
         self.assertEqual(snapshot["summary"]["pending_ips"], 1)
+        self.assertEqual(snapshot["summary"]["failed_auth_ips"], 0)
         self.assertFalse(any(i["type"] == "security_auth_fail" for i in logs.get_logs(limit=20)))
+
+    def test_reported_long_session_close_preserves_new_pending_and_ban(self):
+        cfg = self._cfg(failed_auth_ban_threshold=1)
+        pending_meta = {
+            "client_payload_received": True,
+            "rdp_basic": True,
+            "stage": "server_response",
+            "bytes_vm_to_client": 1000,
+            "bytes_client_to_vm": 100,
+            "duration_seconds": 1,
+        }
+        success_reported_meta = {
+            **pending_meta,
+            "bytes_vm_to_client": 300000,
+            "security_success_reported": True,
+        }
+        with mock.patch.object(security, "get_config", return_value=cfg):
+            security.record_connection_close(
+                "7.7.7.7", "vm1", success_reported_meta
+            )
+            security.record_connection_close("7.7.7.7", "vm2", pending_meta)
+            security.record_connection_close("7.7.7.7", "vm3", pending_meta)
+            with security._state_lock:
+                security._ip_states["7.7.7.7"]["vms"]["vm3"]["pending_auth"][0][
+                    "expires_at_mono"
+                ] = 0
+            banned, _ = security.is_ip_banned("7.7.7.7")
+            self.assertTrue(banned)
+            result = security.record_connection_close(
+                "7.7.7.7", "vm1", success_reported_meta
+            )
+            banned_after, snapshot = security.is_ip_banned("7.7.7.7")
+        self.assertTrue(banned_after)
+        self.assertEqual(snapshot["status"], "banned")
+        self.assertEqual(snapshot["pending_auth_count"], 1)
+        self.assertGreaterEqual(snapshot["failed_auth_window_count"], 1)
+        self.assertEqual(snapshot["ban_count"], 1)
+        self.assertEqual(snapshot["last_reason_code"], "desktop_success")
+        self.assertIsNotNone(snapshot["last_success_at"])
+        self.assertEqual(result.get("events"), [])
 
     def test_state_limit_preserves_banned(self):
         old_max = security.MAX_STATES
@@ -458,13 +587,13 @@ class ProxyTests(IsolatedTestCase):
 
                 t = threading.Thread(target=sender)
                 t.start()
-                data, state = proxy._recv_initial_payload(
+                data, state = rdp_protocol.recv_initial_payload(
                     a, first_timeout=1.0, linger_timeout=2.0, require_rdp_packet=True
                 )
                 t.join()
                 self.assertEqual(state, "received")
                 self.assertEqual(data, payload)
-                ok, reason = proxy.validate_rdp_packet(
+                ok, reason = rdp_protocol.validate_rdp_packet(
                     data, {"rdp_filter_checks": checks}
                 )
                 self.assertTrue(ok, reason)
@@ -475,50 +604,81 @@ class ProxyTests(IsolatedTestCase):
         self.addCleanup(b.close)
         b.sendall(bytes([0x03, 0x00, 0xFF, 0xFF]) + b"A" * 64)
         started = time.monotonic()
-        data, state = proxy._recv_initial_payload(
+        data, state = rdp_protocol.recv_initial_payload(
             a, first_timeout=0.5, linger_timeout=2.0, require_rdp_packet=True
         )
         self.assertLess(time.monotonic() - started, 1.0)
         self.assertEqual(state, "received")
         self.assertLessEqual(len(data), 8192 + 1024)
-        ok, _ = proxy.validate_rdp_packet(
+        ok, _ = rdp_protocol.validate_rdp_packet(
             data, {"rdp_filter_checks": {"tpkt": True, "x224": True, "negotiation": False}}
         )
         self.assertFalse(ok)
 
     def test_connection_slot_limits_and_release(self):
-        old_total, old_vm = proxy.MAX_PROXY_CONNECTIONS, proxy.MAX_VM_CONNECTIONS
-        proxy.MAX_PROXY_CONNECTIONS = 1
-        proxy.MAX_VM_CONNECTIONS = 1
+        old_total, old_vm = (vm_runtime.MAX_PROXY_CONNECTIONS,
+                             vm_runtime.MAX_VM_CONNECTIONS)
+        vm_runtime.MAX_PROXY_CONNECTIONS = 1
+        vm_runtime.MAX_VM_CONNECTIONS = 1
         try:
-            ok, reason = proxy._try_acquire_connection_slot("vm1")
+            ok, reason = vm_runtime.try_acquire_slot("vm1")
             self.assertTrue(ok, reason)
-            ok2, reason2 = proxy._try_acquire_connection_slot("vm1")
+            ok2, reason2 = vm_runtime.try_acquire_slot("vm1")
             self.assertFalse(ok2)
             self.assertEqual(reason2, "global_limit")
-            proxy._release_connection_slot("vm1")
-            ok3, _ = proxy._try_acquire_connection_slot("vm1")
+            vm_runtime.release_slot("vm1")
+            ok3, _ = vm_runtime.try_acquire_slot("vm1")
             self.assertTrue(ok3)
-            proxy._release_connection_slot("vm1")
+            vm_runtime.release_slot("vm1")
         finally:
-            proxy.MAX_PROXY_CONNECTIONS = old_total
-            proxy.MAX_VM_CONNECTIONS = old_vm
+            vm_runtime.MAX_PROXY_CONNECTIONS = old_total
+            vm_runtime.MAX_VM_CONNECTIONS = old_vm
 
-    def test_slot_wrapper_keeps_slot_for_forwarding(self):
-        proxy._try_acquire_connection_slot("vm1")
-        releases = []
+    def test_acquired_slot_guard_releases_on_exception(self):
+        old_total = vm_runtime.MAX_PROXY_CONNECTIONS
+        vm_runtime.MAX_PROXY_CONNECTIONS = 1
+        try:
+            ok, reason = vm_runtime.try_acquire_slot("vm1")
+            self.assertTrue(ok, reason)
+            with self.assertRaises(RuntimeError):
+                with vm_runtime.acquired_slot_guard("vm1"):
+                    raise RuntimeError("boom")
+            ok2, reason2 = vm_runtime.try_acquire_slot("vm1")
+            self.assertTrue(ok2, reason2)
+            vm_runtime.release_slot("vm1")
+        finally:
+            vm_runtime.MAX_PROXY_CONNECTIONS = old_total
 
-        def fake_handle(sock, vm_id, on_slot_release=None):
-            releases.append(on_slot_release)
-            return True
+    def test_connecting_guard_blocks_idle_suspend(self):
+        cfg = {
+            "vms": [{
+                "id": "vm1", "name": "dummy", "ip": "127.0.0.1", "vm_port": 3389,
+                "rdp_port": 33890, "suspend_mode": "suspend", "auto_wake": False,
+                "rdp_filter": False, "rdp_filter_checks": {}, "idle_timeout": 1,
+            }],
+            "libvirt_uri": "qemu:///system",
+        }
+        vm_runtime.mark_activity("vm1")
+        with vm_runtime._activity_lock:
+            vm_runtime._activity_mono["vm1"] = time.monotonic() - 3600
+        sleep_calls = []
+        sleeps = [None, StopIteration()]
 
-        with mock.patch.object(proxy, "handle_client", side_effect=fake_handle):
-            proxy._handle_client_with_slot(object(), "vm1")
-        with proxy._connection_limit_lock:
-            self.assertEqual(proxy._vm_connection_counts.get("vm1"), 1)
-        releases[0]()
-        with proxy._connection_limit_lock:
-            self.assertNotIn("vm1", proxy._vm_connection_counts)
+        def fake_sleep(_seconds):
+            nxt = sleeps.pop(0)
+            if isinstance(nxt, BaseException):
+                raise nxt
+
+        with mock.patch.object(proxy, "get_config", return_value=cfg), \
+             mock.patch.object(proxy, "_raw_vm_state", return_value="running"), \
+             mock.patch.object(proxy, "sleep_vm",
+                               side_effect=lambda *a: sleep_calls.append(a) or (True, "ok")), \
+             mock.patch.object(proxy.time, "sleep", side_effect=fake_sleep):
+            with vm_runtime.connecting_guard("vm1"):
+                with self.assertRaises(StopIteration):
+                    proxy.idle_monitor_loop()
+        self.assertEqual(sleep_calls, [])
+        self.assertFalse(vm_runtime.has_connecting_or_active("vm1"))
 
     def test_keepalive_options_applied(self):
         sock = mock.MagicMock()
@@ -551,11 +711,18 @@ class ProxyTests(IsolatedTestCase):
         vm_ready = threading.Event()
         close_vm = threading.Event()
         vm_conn = {}
+        handler_errors = []
 
         def fake_record_close(ip, vm_id, meta):
             close_calls.append((ip, vm_id, dict(meta)))
             close_event.set()
             return {"snapshot": None, "events": []}
+
+        def run_handler():
+            try:
+                proxy.handle_client(a, "vm1")
+            except BaseException as exc:
+                handler_errors.append(exc)
 
         a, b = socket.socketpair()
         self.addCleanup(a.close)
@@ -583,18 +750,24 @@ class ProxyTests(IsolatedTestCase):
              mock.patch.object(proxy, "get_config", return_value=cfg), \
              mock.patch.object(proxy, "note_connection_open", return_value={"snapshot": None, "events": []}), \
              mock.patch.object(proxy, "is_ip_banned", return_value=(False, {})), \
-             mock.patch.object(proxy, "should_block_wake", return_value=(False, {})), \
              mock.patch.object(proxy, "record_connection_close", side_effect=fake_record_close):
-            started = proxy.handle_client(a, "vm1")
-            self.assertTrue(started)
+            handler_thread = threading.Thread(target=run_handler, daemon=True)
+            handler_thread.start()
             self.assertTrue(vm_ready.wait(2.0))
-            # Close both sides nearly simultaneously to trigger both forward wrappers
+            deadline = time.monotonic() + 2.0
+            while (not vm_runtime.has_active_connection("vm1")
+                   and time.monotonic() < deadline):
+                time.sleep(0.01)
+            self.assertTrue(vm_runtime.has_active_connection("vm1"))
+            # Close both sides nearly simultaneously
             b.close()
             close_vm.set()
             vm_thread.join(timeout=2)
             self.assertTrue(close_event.wait(2.0))
+            handler_thread.join(timeout=2.0)
+            self.assertFalse(handler_thread.is_alive())
+            self.assertEqual(handler_errors, [])
 
-        time.sleep(0.2)
         self.assertEqual(len(close_calls), 1)
         disconnect_logs = [i for i in logs.get_logs(limit=50) if i["type"] == "rdp_disconnect"]
         self.assertEqual(len(disconnect_logs), 1)
@@ -611,12 +784,11 @@ class ProxyTests(IsolatedTestCase):
             }],
             "libvirt_uri": "qemu:///system",
         }
-        proxy.mark_activity("vm1")
-        with proxy._activity_lock:
-            proxy.last_activity["vm1"] = time.time() - 3600
-            proxy._last_activity_mono["vm1"] = time.monotonic() - 3600
-            proxy._last_activity_wall_ref["vm1"] = proxy.last_activity["vm1"]
-        proxy._vm_last_observed_state["vm1"] = "paused"
+        vm_runtime.mark_activity("vm1")
+        with vm_runtime._activity_lock:
+            vm_runtime._activity_wall["vm1"] = time.time() - 3600
+            vm_runtime._activity_mono["vm1"] = time.monotonic() - 3600
+        vm_runtime.set_observed_state("vm1", "paused")
         sleep_calls = []
         sleep_count = {"n": 0}
 
@@ -632,9 +804,10 @@ class ProxyTests(IsolatedTestCase):
             with self.assertRaises(StopIteration):
                 proxy.idle_monitor_loop()
         self.assertEqual(sleep_calls, [])
-        self.assertEqual(proxy._vm_last_observed_state.get("vm1"), "running")
-        with proxy._activity_lock:
-            self.assertGreater(proxy._last_activity_mono["vm1"], time.monotonic() - 10)
+        self.assertEqual(vm_runtime.get_observed_state("vm1"), "running")
+        with vm_runtime._activity_lock:
+            self.assertGreater(vm_runtime._activity_mono["vm1"],
+                               time.monotonic() - 10)
 
 
 class AppTests(IsolatedTestCase):
@@ -745,13 +918,13 @@ class AppTests(IsolatedTestCase):
     def test_test_virsh_uses_safe_args_and_normalizes_uri(self):
         calls = []
 
-        def fake_virsh_cmd(uri, parts):
+        def fake_exec(uri, parts, timeout=10):
             calls.append((uri, list(parts)))
             if parts[0] == "list":
                 return "vm1"
             return "running"
 
-        with mock.patch.object(app_module, "virsh_cmd", side_effect=fake_virsh_cmd):
+        with mock.patch.object(virsh, "_virsh_exec", side_effect=fake_exec):
             resp = self.client.post(
                 "/api/config/test-virsh",
                 data=json.dumps({"libvirt_uri": "", "vms": [{"id": "vm1", "name": "-win 11"}]}),
@@ -759,8 +932,41 @@ class AppTests(IsolatedTestCase):
             )
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["status"], "success")
-        self.assertEqual(calls[0][0], config._cfg["libvirt_uri"])
+        self.assertEqual(calls[0], (config._cfg["libvirt_uri"], ["list", "--all"]))
         self.assertEqual(calls[1], (config._cfg["libvirt_uri"], ["domstate", "--", "-win 11"]))
+
+    def test_origin_matches_request_host_scheme_and_port_boundaries(self):
+        def matches(origin, host, scheme="http"):
+            with app_module.app.test_request_context(
+                "/",
+                headers={"Host": host},
+                environ_overrides={"wsgi.url_scheme": scheme},
+            ):
+                return app_module._origin_matches_request_host(origin)
+
+        cases = [
+            ("http://example.com", "example.com", "http", True),
+            ("https://example.com", "example.com", "http", True),
+            ("https://example.com:443", "example.com:443", "http", True),
+            ("https://example.com", "example.com:443", "http", True),
+            ("http://example.com:80", "example.com", "http", True),
+            ("https://example.com", "example.com", "https", True),
+            ("https://example.com:443", "example.com", "https", True),
+            ("javascript://example.com", "example.com", "http", False),
+            ("ftp://example.com", "example.com", "http", False),
+            ("http://example.com", "example.com", "https", False),
+            ("http://example.com:443", "example.com:443", "http", False),
+            ("http://example.com:443", "example.com", "http", False),
+            ("https://example.com:80", "example.com:80", "http", False),
+            ("https://example.com:80", "example.com", "http", False),
+            ("http://example.com", "example.com:443", "http", False),
+            ("https://example.com", "example.com:80", "http", False),
+            ("http://example.com:80", "example.com:443", "http", False),
+            ("http://sub.example.com", "example.com", "http", False),
+        ]
+        for origin, host, scheme, expected in cases:
+            with self.subTest(origin=origin, host=host, scheme=scheme):
+                self.assertEqual(matches(origin, host, scheme), expected)
 
     def test_security_ip_action_rejects_bad_ip_and_accepts_clear(self):
         resp = self.client.post(

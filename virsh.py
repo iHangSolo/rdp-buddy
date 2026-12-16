@@ -22,6 +22,10 @@ _domain_details_cache_lock = threading.Lock()
 DETAILS_CACHE_TTL = 5.0
 
 
+class VirshError(RuntimeError):
+    """virsh 底层调用失败"""
+
+
 def _normalize_uri(uri):
     uri = (uri or "").strip() if isinstance(uri, str) else ""
     return uri or DEFAULT_LIBVIRT_URI
@@ -42,13 +46,29 @@ def _virsh_exec(uri, parts, timeout=10):
     return out.decode(errors="ignore").strip()
 
 
+def run_virsh(uri, parts, timeout=10):
+    """执行 virsh 命令，失败统一抛出 VirshError"""
+    try:
+        return _virsh_exec(uri, parts, timeout=timeout)
+    except VirshError:
+        raise
+    except subprocess.CalledProcessError as e:
+        output = e.output
+        if isinstance(output, bytes):
+            output = output.decode(errors="ignore")
+        detail = (output or "").strip() if output else str(e)
+        raise VirshError(detail or str(e)) from e
+    except subprocess.TimeoutExpired as e:
+        raise VirshError(f"virsh 执行超时 ({timeout}s)") from e
+    except Exception as e:
+        raise VirshError(str(e)) from e
+
+
 def _exec_virsh_cmd(uri, cmd, timeout=10):
     try:
-        return _virsh_exec(uri, cmd, timeout=timeout)
-    except subprocess.CalledProcessError as e:
-        return f"Error: {e.output.decode(errors='ignore').strip() if e.output else str(e)}"
-    except Exception as e:
-        return f"Error: {str(e)}"
+        return run_virsh(uri, cmd, timeout=timeout)
+    except VirshError as e:
+        return f"Error: {e}"
 
 
 def virsh_cmd(uri, cmd):
@@ -72,6 +92,16 @@ def _parse_kib_to_mib(text):
     return int(int(match.group(1)) / 1024)
 
 
+def _first_attr(element, keys):
+    if element is None:
+        return ""
+    for key in keys:
+        value = element.get(key)
+        if value:
+            return value.strip()
+    return ""
+
+
 def _parse_dumpxml(text):
     details = {
         "uuid": "",
@@ -85,13 +115,7 @@ def _parse_dumpxml(text):
     for iface in root.findall("./devices/interface"):
         mac = (iface.find("mac").get("address", "") if iface.find("mac") is not None else "").strip()
         model = (iface.find("model").get("type", "") if iface.find("model") is not None else "").strip()
-        source_el = iface.find("source")
-        source_name = ""
-        if source_el is not None:
-            for key in ("bridge", "network", "dev"):
-                if source_el.get(key):
-                    source_name = source_el.get(key).strip()
-                    break
+        source_name = _first_attr(iface.find("source"), ("bridge", "network", "dev"))
         if mac:
             details["mac_addresses"].append(mac)
         if source_name:
@@ -104,14 +128,10 @@ def _parse_dumpxml(text):
     for disk in root.findall("./devices/disk"):
         if disk.get("device") != "disk":
             continue
-        source_el = disk.find("source")
         target_el = disk.find("target")
-        source_name = ""
-        if source_el is not None:
-            for key in ("file", "dev", "name", "volume", "protocol"):
-                if source_el.get(key):
-                    source_name = source_el.get(key).strip()
-                    break
+        source_name = _first_attr(
+            disk.find("source"), ("file", "dev", "name", "volume", "protocol")
+        )
         details["disks"].append({
             "target": (target_el.get("dev", "") if target_el is not None else "").strip(),
             "bus": (target_el.get("bus", "") if target_el is not None else "").strip(),
@@ -151,7 +171,7 @@ def _collect_domain_addresses(uri, name):
     seen = set()
     for source in ("agent", "lease", "arp"):
         try:
-            out = _virsh_exec(
+            out = run_virsh(
                 uri,
                 ["domifaddr", "--source", source, "--full", "--", name],
                 timeout=6,
@@ -180,7 +200,7 @@ def _pick_primary_ip(addresses):
 
 
 def list_domain_names(uri):
-    out = _virsh_exec(uri, ["list", "--all", "--name"], timeout=10)
+    out = run_virsh(uri, ["list", "--all", "--name"], timeout=10)
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
@@ -203,7 +223,7 @@ def get_domain_details(uri, name):
     }
 
     try:
-        dominfo = _parse_dominfo(_virsh_exec(uri, ["dominfo", "--", name], timeout=8))
+        dominfo = _parse_dominfo(run_virsh(uri, ["dominfo", "--", name], timeout=8))
         detail["state"] = dominfo.get("state", detail["state"])
         detail["autostart"] = dominfo.get("autostart", "")
         if dominfo.get("cpu(s)"):
@@ -217,7 +237,7 @@ def get_domain_details(uri, name):
         detail["error"] = str(e)
 
     try:
-        xml_details = _parse_dumpxml(_virsh_exec(uri, ["dumpxml", "--", name], timeout=8))
+        xml_details = _parse_dumpxml(run_virsh(uri, ["dumpxml", "--", name], timeout=8))
         detail.update({
             "uuid": xml_details["uuid"] or detail["uuid"],
             "mac_addresses": xml_details["mac_addresses"],
@@ -306,6 +326,38 @@ def get_vm_state(vm):
 def _is_error(result):
     """virsh_cmd 失败时返回 'Error: ...' 字符串"""
     return isinstance(result, str) and result.startswith("Error:")
+
+
+def query_vm_state_or_raise(uri, name, timeout=10, use_cache=True):
+    """查询 VM 状态，失败抛出 VirshError"""
+    result = query_vm_state(uri, name, timeout=timeout, use_cache=use_cache)
+    if _is_error(result):
+        message = result[len("Error:"):].strip() or result
+        raise VirshError(message)
+    return result
+
+
+def test_connection(uri, vm_entries=None):
+    """测试 libvirtd 连接及各 VM 状态，失败抛出 VirshError"""
+    run_virsh(uri, ["list", "--all"])
+    results = ["libvirtd 连接成功"]
+    for vm in vm_entries or []:
+        if isinstance(vm, dict):
+            name = vm.get("name", "")
+            label = vm.get("id", name)
+        elif isinstance(vm, str):
+            name = vm
+            label = vm
+        else:
+            continue
+        if not isinstance(name, str):
+            continue
+        name = name.strip()
+        if not name:
+            continue
+        state = run_virsh(uri, ["domstate", "--", name])
+        results.append(f"VM '{label}' = {state}")
+    return results
 
 
 def wake_vm(vm, uri, known_state=None):

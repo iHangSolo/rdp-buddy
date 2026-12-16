@@ -122,6 +122,5 @@
         nextVmId,
         nextRdpPort,
         parseIntStrict,
-        parseStrictInt: parseIntStrict,
     };
 });
