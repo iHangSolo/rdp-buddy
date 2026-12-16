@@ -4,8 +4,16 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>RDP Buddy</title>
-    <script src="/static/vendor/tailwindcss.js"></script>
     <style>
+        /* Minimal CSS reset replacing the removed Tailwind preflight */
+        *, *::before, *::after { box-sizing: border-box; }
+        html, body { margin: 0; padding: 0; }
+        h1, h2, h3, h4, h5, h6, p { margin: 0; }
+        button, input, select, textarea { font: inherit; color: inherit; margin: 0; padding: 0; }
+        button { background: transparent; border: none; padding: 0; cursor: pointer; }
+        button:disabled { cursor: not-allowed; }
+        svg { display: block; }
+        ::placeholder { color: var(--text-tertiary); opacity: 1; }
         :root {
             --bg: #f3f4f6;
             --bg-card: rgba(255,255,255,0.78);
@@ -459,6 +467,13 @@
             font-size: 10px;
             color: var(--text-tertiary);
         }
+        .field-error {
+            color: var(--danger);
+            margin-top: 6px;
+        }
+        .field-error:empty {
+            display: none;
+        }
         .filter-tree {
             display: flex;
             flex-direction: column;
@@ -552,12 +567,23 @@
         .toggle-track {
             width: 40px;
             height: 22px;
+            display: inline-block;
+            padding: 0;
+            border: none;
             background: var(--border);
             border-radius: 999px;
             position: relative;
             cursor: pointer;
             transition: background 0.25s ease;
             flex-shrink: 0;
+            vertical-align: middle;
+        }
+        .toggle-track:focus-visible,
+        .table-row-clickable:focus-visible,
+        button:focus-visible,
+        [tabindex]:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
         }
         .toggle-track.on { background: var(--accent); }
         .toggle-track::after {
@@ -870,23 +896,23 @@
 
             <div class="nav-group">
                 <div class="nav-label">导航</div>
-                <button class="nav-item active" data-page="overview">
+                <button type="button" class="nav-item active" data-action="set-page" data-page="overview">
                     <span class="nav-icon">◈</span>
                     <span>概览</span>
                 </button>
-                <button class="nav-item" data-page="vms">
+                <button type="button" class="nav-item" data-action="set-page" data-page="vms">
                     <span class="nav-icon">▣</span>
                     <span>虚拟机</span>
                 </button>
-                <button class="nav-item" data-page="security">
+                <button type="button" class="nav-item" data-action="set-page" data-page="security">
                     <span class="nav-icon">⚑</span>
                     <span>安全</span>
                 </button>
-                <button class="nav-item" data-page="logs">
+                <button type="button" class="nav-item" data-action="set-page" data-page="logs">
                     <span class="nav-icon">☰</span>
                     <span>日志</span>
                 </button>
-                <button class="nav-item" data-page="system">
+                <button type="button" class="nav-item" data-action="set-page" data-page="system">
                     <span class="nav-icon">⚙</span>
                     <span>系统设置</span>
                 </button>
@@ -900,11 +926,11 @@
                 </div>
                 <div class="topbar-right">
                     <div class="vm-tabs" id="vm-tabs"></div>
-                    <button class="theme-btn" onclick="toggleTheme()" title="切换主题">
+                    <button type="button" class="theme-btn" data-action="toggle-theme" title="切换主题">
                         <svg id="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
                         <svg id="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
                     </button>
-                    <button class="theme-btn" onclick="setPage('system')" title="系统设置">
+                    <button type="button" class="theme-btn" data-action="set-page" data-page="system" title="系统设置">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
                     </button>
                 </div>
@@ -941,9 +967,9 @@
                                 <span class="tag tag-success" id="vm-filter-badge" style="display:none;"></span>
                             </div>
                             <div class="vm-actions">
-                                <button class="btn-solid" id="btn-wake" disabled>唤醒</button>
-                                <button class="btn-ghost" id="btn-sleep" disabled>挂起</button>
-                                <button class="btn-ghost" id="btn-download" disabled>下载脚本</button>
+                                <button type="button" class="btn-solid" id="btn-wake" data-action="wake-vm" disabled>唤醒</button>
+                                <button type="button" class="btn-ghost" id="btn-sleep" data-action="sleep-vm" disabled>挂起</button>
+                                <button type="button" class="btn-ghost" id="btn-download" data-action="download-script" disabled>下载脚本</button>
                                 <label class="inline-check" title="脚本包含 RDP 断连自动休眠任务">
                                     <input type="checkbox" id="chk-include-sleep" checked>
                                     <span>含休眠</span>
@@ -968,7 +994,7 @@
                     <div class="panel">
                         <div class="action-row" style="margin-bottom:12px;">
                             <h3 class="panel-title" style="margin:0;">近期高风险 IP</h3>
-                            <button class="btn-ghost" onclick="setPage('security')">前往安全页</button>
+                            <button type="button" class="btn-ghost" data-action="set-page" data-page="security">前往安全页</button>
                         </div>
                         <div id="overview-risk-list" class="list-stack"></div>
                     </div>
@@ -977,15 +1003,17 @@
                         <div style="grid-column: span 6;">
                             <div class="action-row" style="margin-bottom:12px;">
                                 <h3 class="panel-title" style="margin:0;">当前 VM 近期事件</h3>
-                                <button class="btn-ghost" onclick="setPage('logs')">查看全部日志</button>
+                                <button type="button" class="btn-ghost" data-action="set-page" data-page="logs">查看全部日志</button>
                             </div>
+                            <div id="overview-vm-log-error" class="field-help field-error" role="status" style="display:none;"></div>
                             <div id="overview-vm-log-list" class="list-stack"></div>
                         </div>
                         <div style="grid-column: span 6;">
                             <div class="action-row" style="margin-bottom:12px;">
                                 <h3 class="panel-title" style="margin:0;">当前 VM 安全事件</h3>
-                                <button class="btn-ghost" onclick="setPage('security')">前往安全页</button>
+                                <button type="button" class="btn-ghost" data-action="set-page" data-page="security">前往安全页</button>
                             </div>
+                            <div id="overview-security-log-error" class="field-help field-error" role="status" style="display:none;"></div>
                             <div id="overview-security-log-list" class="list-stack"></div>
                         </div>
                     </div>
@@ -996,12 +1024,13 @@
                         <div class="action-row" style="margin-bottom:12px;">
                             <h3 class="panel-title" style="margin:0;">虚拟机配置</h3>
                             <div style="display:flex;gap:10px;flex-wrap:wrap;">
-                                <button class="btn-ghost" id="fetch-domains-btn" onclick="fetchLibvirtDomains(true)">读取虚机</button>
-                                <button class="btn-soft" onclick="addVm()">添加虚拟机</button>
-                                <button class="btn-solid" onclick="saveConfig()">保存</button>
+                                <button type="button" class="btn-ghost" id="fetch-domains-btn" data-action="fetch-domains">读取虚机</button>
+                                <button type="button" class="btn-soft" data-action="add-vm">添加虚拟机</button>
+                                <button type="button" class="btn-solid" data-action="save-config">保存</button>
                             </div>
                         </div>
                         <div class="field-help" id="libvirt-domains-hint" style="margin-bottom:14px;"></div>
+                        <div id="vm-config-error" class="field-help field-error" role="alert" style="display:none;"></div>
                         <div id="vm-list" class="list-stack"></div>
                         <div id="vm-list-empty" class="empty-state" style="display:none;"></div>
                     </div>
@@ -1019,13 +1048,13 @@
                         <div class="toggle-row" style="padding-top:0;">
                             <h3 class="panel-title" style="margin:0;" title="同一 IP 再次发起认证，上次待确认即判失败；成功进入桌面则全部豁免">认证失败封禁</h3>
                             <div class="toggle-row-actions">
-                                <button id="sec-rules-collapse-btn" class="btn-ghost collapse-btn" type="button" onclick="toggleSecurityRulesCollapse()" aria-expanded="true">
+                                <button id="sec-rules-collapse-btn" class="btn-ghost collapse-btn" type="button" data-action="toggle-rules-collapse" aria-expanded="true">
                                     <span class="chevron">▾</span>
                                     <span class="label">收起</span>
                                 </button>
                                 <div class="inline-toggle-note">
                                     <span id="sec-enabled-label">安全功能</span>
-                                    <div id="sec-enabled-toggle" class="toggle-track" onclick="toggleSecurityEnabled()"></div>
+                                    <button type="button" id="sec-enabled-toggle" class="toggle-track" role="switch" aria-checked="true" aria-labelledby="sec-enabled-label" data-action="toggle-security-enabled"></button>
                                 </div>
                             </div>
                         </div>
@@ -1036,15 +1065,15 @@
                                 <h3 class="panel-title">认证阶段判定</h3>
                                 <div class="field-grid dense-grid">
                                     <div class="field-group">
-                                        <label class="field-label">认证阶段最大下行（字节）</label>
+                                        <label class="field-label" for="sec-auth-phase-max">认证阶段最大下行（字节）</label>
                                         <input id="sec-auth-phase-max" class="input-line" type="number" min="1024">
                                     </div>
                                     <div class="field-group">
-                                        <label class="field-label">成功桌面最小下行（字节）</label>
+                                        <label class="field-label" for="sec-success-min">成功桌面最小下行（字节）</label>
                                         <input id="sec-success-min" class="input-line" type="number" min="65536">
                                     </div>
                                     <div class="field-group">
-                                        <label class="field-label">待确认兜底宽限（秒）</label>
+                                        <label class="field-label" for="sec-pending-grace">待确认兜底宽限（秒）</label>
                                         <input id="sec-pending-grace" class="input-line" type="number" min="5">
                                     </div>
                                 </div>
@@ -1053,21 +1082,21 @@
                                 <h3 class="panel-title">封禁动作</h3>
                                 <div class="field-grid dense-grid">
                                     <div class="field-group">
-                                        <label class="field-label">失败统计窗口（分钟）</label>
+                                        <label class="field-label" for="sec-failed-window">失败统计窗口（分钟）</label>
                                         <input id="sec-failed-window" class="input-line" type="number" min="1">
                                     </div>
                                     <div class="field-group">
-                                        <label class="field-label">达到次数后封禁</label>
+                                        <label class="field-label" for="sec-ban-threshold">达到次数后封禁</label>
                                         <input id="sec-ban-threshold" class="input-line" type="number" min="1">
                                     </div>
                                     <div class="field-group">
-                                        <label class="field-label">封禁时长（分钟）</label>
+                                        <label class="field-label" for="sec-ban-minutes">封禁时长（分钟）</label>
                                         <input id="sec-ban-minutes" class="input-line" type="number" min="1">
                                     </div>
                                 </div>
                             </div>
                             <div style="grid-column: span 12;">
-                                <h3 class="panel-title">白名单</h3>
+                                <label class="panel-title" for="sec-whitelist" style="display:block;">白名单</label>
                                 <textarea id="sec-whitelist" class="textarea-line" placeholder="192.168.123.10&#10;10.0.0.5"></textarea>
                             </div>
                         </div>
@@ -1077,10 +1106,11 @@
                         <div class="action-row" style="margin-bottom:12px;">
                             <h3 class="panel-title" style="margin:0;">实时安全状态</h3>
                             <div style="display:flex;gap:10px;flex-wrap:wrap;">
-                                <button class="btn-ghost" onclick="clearAllSecurityState()">清空运行状态</button>
-                                <button class="btn-solid" onclick="saveConfig()">保存安全策略</button>
+                                <button type="button" class="btn-ghost" data-action="clear-all-security">清空运行状态</button>
+                                <button type="button" class="btn-solid" data-action="save-config">保存安全策略</button>
                             </div>
                         </div>
+                        <div id="security-runtime-error" class="field-help field-error" role="alert" style="display:none;"></div>
                         <div class="table-wrap">
                             <table>
                                 <thead>
@@ -1105,9 +1135,10 @@
                             <h3 class="panel-title" style="margin:0;">IP 明细</h3>
                             <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
                                 <span class="tag tag-neutral" id="security-selected-ip">未选择</span>
-                                <button class="btn-ghost" onclick="refreshSecurityIpLogs()">刷新</button>
+                                <button type="button" class="btn-ghost" data-action="refresh-security-ip-logs">刷新</button>
                             </div>
                         </div>
+                        <div id="security-ip-log-error" class="field-help field-error" role="status" style="display:none;"></div>
                         <div id="security-ip-log-container" class="list-stack"></div>
                     </div>
                 </section>
@@ -1117,13 +1148,13 @@
                         <div class="action-row" style="margin-bottom:12px;">
                             <h3 class="panel-title" style="margin:0;">日志筛选</h3>
                             <div style="display:flex;gap:10px;flex-wrap:wrap;">
-                                <button class="btn-ghost" onclick="resetLogFilters()">重置</button>
-                                <button class="btn-solid" onclick="applyLogFilters()">应用筛选</button>
+                                <button type="button" class="btn-ghost" data-action="reset-log-filters">重置</button>
+                                <button type="button" class="btn-solid" data-action="apply-log-filters">应用筛选</button>
                             </div>
                         </div>
                         <div class="field-grid dense-grid">
                             <div class="field-group">
-                                <label class="field-label">分类</label>
+                                <label class="field-label" for="log-filter-category">分类</label>
                                 <select id="log-filter-category" class="input-line">
                                     <option value="all">全部</option>
                                     <option value="vm">VM / 连接</option>
@@ -1132,20 +1163,20 @@
                                 </select>
                             </div>
                             <div class="field-group">
-                                <label class="field-label">VM</label>
+                                <label class="field-label" for="log-filter-vm">VM</label>
                                 <select id="log-filter-vm" class="input-line"></select>
                             </div>
                             <div class="field-group">
-                                <label class="field-label">IP</label>
+                                <label class="field-label" for="log-filter-ip">IP</label>
                                 <input id="log-filter-ip" class="input-line" list="log-ip-options" placeholder="例如 1.2.3.4">
                                 <datalist id="log-ip-options"></datalist>
                             </div>
                             <div class="field-group">
-                                <label class="field-label">事件类型</label>
+                                <label class="field-label" for="log-filter-type">事件类型</label>
                                 <select id="log-filter-type" class="input-line"></select>
                             </div>
                             <div class="field-group full">
-                                <label class="field-label">关键字</label>
+                                <label class="field-label" for="log-filter-keyword">关键字</label>
                                 <input id="log-filter-keyword" class="input-line" placeholder="按消息、IP、VM 或原因搜索">
                             </div>
                         </div>
@@ -1158,8 +1189,9 @@
                                 <span class="live-dot"></span>
                                 <span class="field-help" id="log-summary-text"></span>
                             </div>
-                            <button class="btn-ghost" onclick="clearLogs()">清空当前视图</button>
+                            <button type="button" class="btn-ghost" data-action="clear-logs">清空当前视图</button>
                         </div>
+                        <div id="log-error" class="field-help field-error" role="status" style="display:none;"></div>
                         <div id="log-container" class="list-stack"></div>
                     </div>
                 </section>
@@ -1168,24 +1200,26 @@
                     <div class="panel">
                         <div class="action-row" style="margin-bottom:12px;">
                             <h3 class="panel-title" style="margin:0;">基础设置</h3>
-                            <button class="btn-ghost" onclick="testVirsh()" id="test-virsh-btn">测试连接</button>
+                            <button type="button" class="btn-ghost" data-action="test-virsh" id="test-virsh-btn">测试连接</button>
                         </div>
                         <div class="field-grid">
                             <div class="field-group full">
-                                <label class="field-label">libvirt URI</label>
-                                <input id="s-libvirt-uri" class="input-line" value="qemu:///system">
+                                <label class="field-label" for="s-libvirt-uri">libvirt URI</label>
+                                <input id="s-libvirt-uri" class="input-line" value="qemu:///system" placeholder="qemu:///system">
                             </div>
                             <div class="field-group">
-                                <label class="field-label">Web 端口</label>
-                                <input id="s-web-port" class="input-line" type="number">
+                                <label class="field-label" for="s-web-port">Web 端口</label>
+                                <input id="s-web-port" class="input-line" type="number" min="1" max="65535">
+                                <div class="field-help" id="s-web-port-help"></div>
                             </div>
                             <div class="field-group">
-                                <label class="field-label">轮询间隔（秒）</label>
-                                <input id="s-poll-interval" class="input-line" type="number">
+                                <label class="field-label" for="s-poll-interval">轮询间隔（秒）</label>
+                                <input id="s-poll-interval" class="input-line" type="number" min="1">
                             </div>
                             <div class="field-group full">
-                                <label class="field-label">宿主机地址</label>
+                                <label class="field-label" for="s-web-host">宿主机地址</label>
                                 <input id="s-web-host" class="input-line">
+                                <div class="field-help" id="s-web-host-help"></div>
                             </div>
                         </div>
                     </div>
@@ -1194,23 +1228,31 @@
                         <h3 class="panel-title">认证与调试</h3>
                         <div class="field-grid">
                             <div class="field-group">
-                                <label class="field-label">用户名</label>
+                                <label class="field-label" for="s-web-username">用户名</label>
                                 <input id="s-web-username" class="input-line" placeholder="用户名">
                             </div>
                             <div class="field-group">
-                                <label class="field-label">密码</label>
+                                <label class="field-label" for="s-web-password">密码</label>
                                 <input id="s-web-password" class="input-line" type="password" placeholder="密码">
                             </div>
                         </div>
-                        <div class="toggle-row" style="border-top:1px solid var(--border);margin-top:14px;">
-                            <div class="rule-title">调试日志</div>
-                            <div id="s-debug-toggle" class="toggle-track" onclick="this.classList.toggle('on')"></div>
+                        <div class="field-help" id="s-auth-help" style="margin-top:6px;">留空保持不变；清除认证后无需登录</div>
+                        <div class="toggle-row" style="margin-top:8px;">
+                            <label class="inline-check" for="s-clear-auth">
+                                <input type="checkbox" id="s-clear-auth">
+                                <span>清除认证（用户名与密码）</span>
+                            </label>
                         </div>
+                        <div class="toggle-row" style="border-top:1px solid var(--border);margin-top:14px;">
+                            <div class="rule-title" id="s-debug-label">调试日志</div>
+                            <button type="button" id="s-debug-toggle" class="toggle-track" role="switch" aria-checked="false" aria-labelledby="s-debug-label" data-action="toggle-debug"></button>
+                        </div>
+                        <div id="system-config-error" class="field-help field-error" role="alert" style="display:none;"></div>
                         <div class="action-row" style="border-top:1px solid var(--border);margin-top:12px;padding-top:12px;">
                             <div class="field-help" id="test-result"></div>
                             <div style="display:flex;gap:10px;flex-wrap:wrap;">
-                                <button class="btn-ghost" onclick="resetConfig()">恢复默认</button>
-                                <button class="btn-solid" onclick="saveConfig()">保存全部配置</button>
+                                <button type="button" class="btn-ghost" data-action="reset-config">恢复默认</button>
+                                <button type="button" class="btn-solid" data-action="save-config">保存全部配置</button>
                             </div>
                         </div>
                     </div>
@@ -1226,6 +1268,7 @@
     <script>
         window.__INITIAL_CONFIG__ = {{ config | tojson | safe }};
     </script>
+    <script src="/static/utils.js"></script>
     <script src="/static/app.js"></script>
 </body>
 </html>

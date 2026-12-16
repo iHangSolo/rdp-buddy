@@ -1,16 +1,40 @@
 # -*- coding: utf-8 -*-
 """VM 控制：virsh 命令封装"""
+import copy
 import re
+import shlex
 import subprocess
+import threading
 import time
 import xml.etree.ElementTree as ET
 from config import get_config
 
 
+DEFAULT_LIBVIRT_URI = "qemu:///system"
+STATE_CACHE_TTL = 2.0
+
+_state_cache = {}
+_state_key_locks = {}
+_state_generations = {}
+_state_cache_lock = threading.Lock()
+_domain_details_cache = {}
+_domain_details_cache_lock = threading.Lock()
+DETAILS_CACHE_TTL = 5.0
+
+
+def _normalize_uri(uri):
+    uri = (uri or "").strip() if isinstance(uri, str) else ""
+    return uri or DEFAULT_LIBVIRT_URI
+
+
 def _virsh_exec(uri, parts, timeout=10):
     if isinstance(parts, str):
-        parts = parts.split()
-    args = ["virsh", "-c", uri] + list(parts)
+        parts = shlex.split(parts)
+    elif isinstance(parts, (list, tuple)):
+        parts = list(parts)
+    else:
+        parts = list(parts)
+    args = ["virsh", "-c", _normalize_uri(uri)] + parts
     cfg = get_config()
     if cfg.get("debug"):
         print(f"[Virsh] {' '.join(args)}")
@@ -18,13 +42,17 @@ def _virsh_exec(uri, parts, timeout=10):
     return out.decode(errors="ignore").strip()
 
 
-def virsh_cmd(uri, cmd):
+def _exec_virsh_cmd(uri, cmd, timeout=10):
     try:
-        return _virsh_exec(uri, cmd)
+        return _virsh_exec(uri, cmd, timeout=timeout)
     except subprocess.CalledProcessError as e:
         return f"Error: {e.output.decode(errors='ignore').strip() if e.output else str(e)}"
     except Exception as e:
         return f"Error: {str(e)}"
+
+
+def virsh_cmd(uri, cmd):
+    return _exec_virsh_cmd(uri, cmd)
 
 
 def _parse_dominfo(text):
@@ -123,7 +151,11 @@ def _collect_domain_addresses(uri, name):
     seen = set()
     for source in ("agent", "lease", "arp"):
         try:
-            out = _virsh_exec(uri, ["domifaddr", name, "--source", source, "--full"], timeout=6)
+            out = _virsh_exec(
+                uri,
+                ["domifaddr", "--source", source, "--full", "--", name],
+                timeout=6,
+            )
         except Exception:
             continue
         for row in _parse_domifaddr(out, source):
@@ -171,7 +203,7 @@ def get_domain_details(uri, name):
     }
 
     try:
-        dominfo = _parse_dominfo(_virsh_exec(uri, ["dominfo", name], timeout=8))
+        dominfo = _parse_dominfo(_virsh_exec(uri, ["dominfo", "--", name], timeout=8))
         detail["state"] = dominfo.get("state", detail["state"])
         detail["autostart"] = dominfo.get("autostart", "")
         if dominfo.get("cpu(s)"):
@@ -185,7 +217,7 @@ def get_domain_details(uri, name):
         detail["error"] = str(e)
 
     try:
-        xml_details = _parse_dumpxml(_virsh_exec(uri, ["dumpxml", name], timeout=8))
+        xml_details = _parse_dumpxml(_virsh_exec(uri, ["dumpxml", "--", name], timeout=8))
         detail.update({
             "uuid": xml_details["uuid"] or detail["uuid"],
             "mac_addresses": xml_details["mac_addresses"],
@@ -196,20 +228,79 @@ def get_domain_details(uri, name):
         if not detail["error"]:
             detail["error"] = str(e)
 
-    addresses = _collect_domain_addresses(uri, name)
-    detail["addresses"] = addresses
-    detail["ips"] = [row["address"] for row in addresses]
-    detail["primary_ip"] = _pick_primary_ip(addresses)
+    state_lower = detail["state"].strip().lower()
+    if state_lower.startswith("running"):
+        addresses = _collect_domain_addresses(uri, name)
+        detail["addresses"] = addresses
+        detail["ips"] = [row["address"] for row in addresses]
+        detail["primary_ip"] = _pick_primary_ip(addresses)
     return detail
 
 
-def list_domain_details(uri):
-    return [get_domain_details(uri, name) for name in list_domain_names(uri)]
+def invalidate_domain_details(uri=None):
+    with _domain_details_cache_lock:
+        if uri is None:
+            _domain_details_cache.clear()
+        else:
+            _domain_details_cache.pop(_normalize_uri(uri), None)
+
+
+def list_domain_details(uri, use_cache=True):
+    uri = _normalize_uri(uri)
+    now = time.monotonic()
+    if use_cache:
+        with _domain_details_cache_lock:
+            entry = _domain_details_cache.get(uri)
+            if entry is not None and now - entry[0] <= DETAILS_CACHE_TTL:
+                return copy.deepcopy(entry[1])
+    details = [get_domain_details(uri, name) for name in list_domain_names(uri)]
+    with _domain_details_cache_lock:
+        _domain_details_cache[uri] = (time.monotonic(), copy.deepcopy(details))
+    return details
+
+
+def invalidate_vm_state(uri, name):
+    key = (_normalize_uri(uri), name)
+    with _state_cache_lock:
+        _state_cache.pop(key, None)
+        _state_generations[key] = _state_generations.get(key, 0) + 1
+
+
+def query_vm_state(uri, name, timeout=10, use_cache=True):
+    """查询 VM 原始状态；成功结果短暂缓存并合并并发相同查询"""
+    uri = _normalize_uri(uri)
+    if not use_cache:
+        return _exec_virsh_cmd(uri, ["domstate", "--", name], timeout=timeout)
+
+    key = (uri, name)
+    now = time.monotonic()
+    with _state_cache_lock:
+        entry = _state_cache.get(key)
+        if entry is not None and now - entry[0] <= STATE_CACHE_TTL:
+            return entry[1]
+        key_lock = _state_key_locks.get(key)
+        if key_lock is None:
+            key_lock = threading.Lock()
+            _state_key_locks[key] = key_lock
+        generation = _state_generations.get(key, 0)
+
+    with key_lock:
+        with _state_cache_lock:
+            entry = _state_cache.get(key)
+            if entry is not None and time.monotonic() - entry[0] <= STATE_CACHE_TTL:
+                return entry[1]
+            generation = _state_generations.get(key, 0)
+        result = _exec_virsh_cmd(uri, ["domstate", "--", name], timeout=timeout)
+        if not _is_error(result):
+            with _state_cache_lock:
+                if _state_generations.get(key, 0) == generation:
+                    _state_cache[key] = (time.monotonic(), result)
+        return result
 
 
 def get_vm_state(vm):
     uri = get_config()["libvirt_uri"]
-    return virsh_cmd(uri, f"domstate {vm['name']}")
+    return query_vm_state(uri, vm["name"])
 
 
 def _is_error(result):
@@ -217,35 +308,47 @@ def _is_error(result):
     return isinstance(result, str) and result.startswith("Error:")
 
 
-def wake_vm(vm, uri):
+def wake_vm(vm, uri, known_state=None):
     """返回 (ok, message)：virsh 执行失败时 ok=False"""
-    raw_state = virsh_cmd(uri, f"domstate {vm['name']}")
+    raw_state = known_state if known_state is not None else query_vm_state(
+        uri, vm["name"], use_cache=False
+    )
     if _is_error(raw_state):
         return False, f"VM '{vm['id']}' 状态查询失败: {raw_state}"
     state = raw_state.lower()
     if "paused" in state:
-        result = virsh_cmd(uri, f"resume {vm['name']}")
+        try:
+            result = virsh_cmd(uri, ["resume", "--", vm["name"]])
+        finally:
+            invalidate_vm_state(uri, vm["name"])
+            invalidate_domain_details(uri)
         if _is_error(result):
             return False, f"VM '{vm['id']}' 恢复失败: {result}"
-        time.sleep(2)
         return True, f"VM '{vm['id']}' 已恢复 (Resume)"
     elif "shut off" in state or "saved" in state:
-        result = virsh_cmd(uri, f"start {vm['name']}")
+        try:
+            result = virsh_cmd(uri, ["start", "--", vm["name"]])
+        finally:
+            invalidate_vm_state(uri, vm["name"])
+            invalidate_domain_details(uri)
         if _is_error(result):
             return False, f"VM '{vm['id']}' 启动失败: {result}"
-        time.sleep(5)
         return True, f"VM '{vm['id']}' 已启动 (Start)"
     return True, f"VM '{vm['id']}' 状态: {state}，无需操作"
 
 
 def sleep_vm(vm, uri):
     """返回 (ok, message)：virsh 执行失败时 ok=False"""
-    if vm["suspend_mode"] == "managedsave":
-        result = virsh_cmd(uri, f"managedsave {vm['name']}")
+    try:
+        if vm["suspend_mode"] == "managedsave":
+            result = virsh_cmd(uri, ["managedsave", "--", vm["name"]])
+            if _is_error(result):
+                return False, f"VM '{vm['id']}' managedsave 失败: {result}"
+            return True, f"VM '{vm['id']}' 已 managedsave"
+        result = virsh_cmd(uri, ["suspend", "--", vm["name"]])
         if _is_error(result):
-            return False, f"VM '{vm['id']}' managedsave 失败: {result}"
-        return True, f"VM '{vm['id']}' 已 managedsave"
-    result = virsh_cmd(uri, f"suspend {vm['name']}")
-    if _is_error(result):
-        return False, f"VM '{vm['id']}' suspend 失败: {result}"
-    return True, f"VM '{vm['id']}' 已 suspend"
+            return False, f"VM '{vm['id']}' suspend 失败: {result}"
+        return True, f"VM '{vm['id']}' 已 suspend"
+    finally:
+        invalidate_vm_state(uri, vm["name"])
+        invalidate_domain_details(uri)

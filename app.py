@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
 """Flask 应用入口：路由注册 + 启动编排"""
 import hmac
+import os
+import re
 import socket
 import threading
 import time
 from functools import wraps
+from urllib.parse import quote, urlsplit
+from xml.sax.saxutils import escape as xml_escape
+
 from flask import Flask, jsonify, render_template, request
 
 import config
@@ -21,56 +26,131 @@ from proxy import (mark_activity, start_all_listeners, sync_listeners,
 # ================= Flask 应用 =================
 app = Flask(__name__)
 
+_HOST_IP_CACHE_TTL = 60.0
+_host_ip_cache = {"ip": None, "ts": 0.0}
+_host_ip_lock = threading.Lock()
+
+
+def _strip_control_chars(value):
+    if not isinstance(value, str):
+        return ""
+    return "".join(ch for ch in value if ord(ch) >= 32 and ord(ch) != 127)
+
+
+def _clean_log_text(value, max_len=64, fallback="-"):
+    if value is None:
+        text = ""
+    elif isinstance(value, str):
+        text = value
+    else:
+        text = str(value)
+    cleaned = _strip_control_chars(text).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len]
+    return cleaned or fallback
+
+
+def _sanitize_bat_value(value, max_len=128):
+    if value is None:
+        text = ""
+    elif isinstance(value, str):
+        text = value
+    else:
+        text = str(value)
+    cleaned = _strip_control_chars(text).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len]
+    return cleaned
+
 
 def _detect_host_ip():
+    now = time.monotonic()
+    with _host_ip_lock:
+        cached_ip = _host_ip_cache["ip"]
+        if cached_ip and (now - _host_ip_cache["ts"]) < _HOST_IP_CACHE_TTL:
+            return cached_ip
+        ip = None
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(1.0)
+                sock.connect(("8.8.8.8", 80))
+                candidate = sock.getsockname()[0]
+                if candidate and not candidate.startswith("127."):
+                    ip = candidate
+        except Exception:
+            pass
+        if not ip:
+            try:
+                candidate = socket.gethostbyname(socket.gethostname())
+                if candidate and not candidate.startswith("127."):
+                    ip = candidate
+            except Exception:
+                pass
+        if not ip:
+            ip = "127.0.0.1"
+        _host_ip_cache["ip"] = ip
+        _host_ip_cache["ts"] = now
+        return ip
+
+
+def _host_header_port(host_header):
+    host = _strip_control_chars(host_header or "").strip()
+    if not host:
+        return None
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.connect(("8.8.8.8", 80))
-        ip = sock.getsockname()[0]
-        sock.close()
-        if ip and not ip.startswith("127."):
-            return ip
+        parsed = urlsplit("//" + host)
+        return parsed.port
     except Exception:
-        pass
-    try:
-        ip = socket.gethostbyname(socket.gethostname())
-        if ip and not ip.startswith("127."):
-            return ip
-    except Exception:
-        pass
-    return "127.0.0.1"
+        return None
 
 
 def resolve_web_host(cfg, req=None):
-    configured = (cfg.get("web_host") or "").strip().rstrip("/")
+    configured = _strip_control_chars(cfg.get("web_host") or "").strip().rstrip("/")
     if configured:
         return configured
     detected_ip = _detect_host_ip()
     port = ""
     if req and getattr(req, "host", ""):
-        host = req.host
-        if host.count(":") == 1:
-            maybe_port = host.rsplit(":", 1)[1]
-            if maybe_port.isdigit():
-                port = maybe_port
+        parsed_port = _host_header_port(req.host)
+        if parsed_port:
+            port = str(parsed_port)
     if not port and cfg.get("web_port"):
         port = str(cfg["web_port"])
+    if port and ":" in detected_ip and not detected_ip.startswith("["):
+        detected_ip = f"[{detected_ip}]"
     return f"{detected_ip}:{port}" if port else detected_ip
 
 
 def runtime_config(cfg, req=None):
     data = config.sanitize_config(cfg)
     data["resolved_web_host"] = resolve_web_host(cfg, req)
+    data["web_port_from_env"] = bool(os.getenv("WEB_PORT"))
     return data
 
 
 # ================= Web 基础鉴权 =================
 
+def _auth_bytes(value):
+    if value is None:
+        return b""
+    if isinstance(value, bytes):
+        return value
+    if not isinstance(value, str):
+        value = str(value)
+    return value.encode("utf-8", "replace")
+
+
 def check_auth(username, password):
     cfg = config.get_config()
-    if not cfg.get("web_username"):
+    expected_username = cfg.get("web_username")
+    if not expected_username:
         return True
-    return username == cfg["web_username"] and password == cfg["web_password"]
+    expected_password = cfg.get("web_password") or ""
+    username_ok = hmac.compare_digest(_auth_bytes(username),
+                                      _auth_bytes(expected_username))
+    password_ok = hmac.compare_digest(_auth_bytes(password),
+                                      _auth_bytes(expected_password))
+    return username_ok and password_ok
 
 
 def requires_auth(f):
@@ -83,6 +163,80 @@ def requires_auth(f):
                 return "请登录", 401, {"WWW-Authenticate": 'Basic realm="RDP Buddy"'}
         return f(*args, **kwargs)
     return decorated
+
+
+def _origin_matches_request_host(value):
+    origin = _strip_control_chars(value).strip()
+    if not origin:
+        return False
+    try:
+        parsed = urlsplit(origin)
+        origin_host = (parsed.hostname or "").lower()
+        origin_port = parsed.port
+    except Exception:
+        return False
+    req_host_raw = _strip_control_chars(getattr(request, "host", "") or "").strip()
+    try:
+        req_parsed = urlsplit("//" + req_host_raw)
+        req_host = (req_parsed.hostname or "").lower()
+        req_port = req_parsed.port
+    except Exception:
+        return False
+    if not origin_host or not req_host or origin_host != req_host:
+        return False
+    if origin_port is None and req_port is None:
+        return True
+    if origin_port is not None and req_port is not None:
+        return origin_port == req_port
+    explicit_port = origin_port if origin_port is not None else req_port
+    return explicit_port in (80, 443)
+
+
+def require_same_origin(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        xrw = request.headers.get("X-Requested-With", "")
+        if not isinstance(xrw, str) or xrw.strip().lower() != "xmlhttprequest":
+            return jsonify({"status": "error", "message": "缺少同源请求标识"}), 403
+        for header in ("Origin", "Referer"):
+            value = request.headers.get(header)
+            if value is not None and not _origin_matches_request_host(value):
+                return jsonify({"status": "error", "message": "跨站请求被拒绝"}), 403
+        return f(*args, **kwargs)
+    return decorated
+
+
+def _parse_json_object(allow_empty=True):
+    content_type = request.headers.get("Content-Type", "")
+    if not isinstance(content_type, str) or not content_type.strip().lower().startswith("application/json"):
+        return None, (jsonify({"status": "error", "message": "Content-Type 必须为 application/json"}), 400)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or (not allow_empty and not data):
+        return None, (jsonify({"status": "error", "message": "无效 JSON"}), 400)
+    return data, None
+
+
+def _normalize_libvirt_uri(raw_uri, cfg):
+    uri = _strip_control_chars(raw_uri).strip() if isinstance(raw_uri, str) else ""
+    if not uri:
+        configured = cfg.get("libvirt_uri")
+        uri = _strip_control_chars(configured).strip() if isinstance(configured, str) else ""
+    return uri or "qemu:///system"
+
+
+def _sanitize_ip_value(value):
+    if not isinstance(value, str):
+        return ""
+    cleaned = _strip_control_chars(value).strip()
+    if not cleaned or len(cleaned) > 64:
+        return ""
+    if any(ch.isspace() for ch in cleaned):
+        return ""
+    return cleaned
+
+
+def _is_virsh_error(result):
+    return not isinstance(result, str) or result.strip().startswith("Error:")
 
 
 # ================= Web 路由 =================
@@ -115,6 +269,7 @@ def api_vm_state(vm_id):
 
 @app.route("/api/vm/<vm_id>/wake", methods=["POST"])
 @requires_auth
+@require_same_origin
 def api_vm_wake(vm_id):
     vm = config.find_vm(vm_id)
     if not vm:
@@ -130,6 +285,7 @@ def api_vm_wake(vm_id):
 
 @app.route("/api/vm/<vm_id>/sleep", methods=["POST"])
 @requires_auth
+@require_same_origin
 def api_vm_sleep(vm_id):
     vm = config.find_vm(vm_id)
     if not vm:
@@ -181,16 +337,23 @@ def api_security_runtime():
 
 @app.route("/api/security/ip-action", methods=["POST"])
 @requires_auth
+@require_same_origin
 def api_security_ip_action():
-    data = request.get_json(force=True, silent=True) or {}
-    action = (data.get("action") or "").strip()
-    ip = (data.get("ip") or "").strip()
+    data, err = _parse_json_object()
+    if err:
+        return err
+    raw_action = data.get("action")
+    action = raw_action.strip() if isinstance(raw_action, str) else ""
     if action == "clear_all":
         security.clear_all_states()
         logs.add_log("security_clear", "-", "已清空全部安全运行状态", action="clear_all")
         return jsonify({"status": "success"})
-    if not ip:
+    raw_ip = data.get("ip")
+    ip = _sanitize_ip_value(raw_ip)
+    if raw_ip is None or (isinstance(raw_ip, str) and not raw_ip.strip()):
         return jsonify({"status": "error", "message": "缺少 IP"}), 400
+    if not ip:
+        return jsonify({"status": "error", "message": "IP 无效"}), 400
     if action == "clear":
         security.clear_ip_state(ip)
         logs.add_log("security_clear", "-", f"已清除 IP {ip} 的安全状态", ip=ip, action="clear")
@@ -203,13 +366,19 @@ def api_security_ip_action():
 @app.route("/sleep", methods=["GET", "POST"])
 def endpoint_sleep():
     cfg = config.get_config()
-    token = cfg.get("sleep_token") or ""
-    provided = request.args.get("token", "")
-    if token and not hmac.compare_digest(provided, token):
-        vm_arg = (request.args.get("vm") or "-").strip() or "-"
+    raw_token = cfg.get("sleep_token")
+    token = raw_token.strip() if isinstance(raw_token, str) else ""
+    provided = request.args.get("token", "") or ""
+    vm_arg = _clean_log_text(request.args.get("vm"), 64, fallback="-")
+    if not token:
+        logs.add_log("sleep_denied", vm_arg,
+                     "/sleep 鉴权失败（sleep_token 未配置）",
+                     ip=request.remote_addr, reason="token_not_configured")
+        return "Forbidden", 403
+    if not hmac.compare_digest(_auth_bytes(provided), _auth_bytes(token)):
         logs.add_log("sleep_denied", vm_arg,
                      "/sleep 鉴权失败（token 无效）",
-                     ip=request.remote_addr)
+                     ip=request.remote_addr, reason="token_invalid")
         return "Forbidden", 403
     uri = cfg["libvirt_uri"]
     vm_id = request.args.get("vm")
@@ -241,67 +410,97 @@ def api_get_config():
 
 @app.route("/api/config", methods=["POST"])
 @requires_auth
+@require_same_origin
 def api_set_config():
-    data = request.get_json(force=True, silent=True)
-    if not data:
-        return jsonify({"status": "error", "message": "无效 JSON"}), 400
+    data, err = _parse_json_object(allow_empty=False)
+    if err:
+        return err
     try:
         new_cfg = config.update_config(data)
-        sync_listeners()
-        vm_count = len(new_cfg.get("vms", []))
-        logs.add_log("config_save", "-", f"配置已保存 ({vm_count} 台 VM)")
-        return jsonify({"status": "success", "config": runtime_config(new_cfg, request)})
-    except Exception as e:
+    except config.ConfigValidationError as e:
         return jsonify({"status": "error", "message": str(e)}), 400
+    except config.ConfigSaveError as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+    sync_listeners()
+    vm_count = len(new_cfg.get("vms", []))
+    logs.add_log("config_save", "-", f"配置已保存 ({vm_count} 台 VM)")
+    return jsonify({"status": "success", "config": runtime_config(new_cfg, request)})
 
 
 @app.route("/api/config/reset", methods=["POST"])
 @requires_auth
+@require_same_origin
 def api_reset_config():
-    new_cfg = config.reset_config()
+    try:
+        new_cfg = config.reset_config()
+    except config.ConfigSaveError as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
     sync_listeners()
+    logs.add_log("config_reset", "-", "配置已恢复默认")
     return jsonify({"status": "success",
                     "config": runtime_config(new_cfg, request)})
 
 
 @app.route("/api/config/test-virsh", methods=["POST"])
 @requires_auth
+@require_same_origin
 def api_test_virsh():
-    data = request.get_json(force=True, silent=True) or {}
-    test_uri = data.get("libvirt_uri", config.get_config()["libvirt_uri"])
+    data, err = _parse_json_object()
+    if err:
+        return err
+    cfg = config.get_config()
+    test_uri = _normalize_libvirt_uri(data.get("libvirt_uri"), cfg)
     vms = data.get("vms", [])
+    if vms is None:
+        vms = []
+    if not isinstance(vms, list):
+        return jsonify({"status": "error", "message": "vms 必须为列表"}), 400
     results = []
     try:
-        import subprocess
-        out = subprocess.check_output(
-            ["virsh", "-c", test_uri, "list", "--all"],
-            stderr=subprocess.STDOUT, timeout=10
-        ).decode().strip()
+        out = virsh_cmd(test_uri, ["list", "--all"])
+        if _is_virsh_error(out):
+            return jsonify({"status": "error", "message": out})
         results.append("libvirtd 连接成功")
         for vm in vms:
+            if not isinstance(vm, dict):
+                continue
             name = vm.get("name", "")
-            if name:
-                state = subprocess.check_output(
-                    ["virsh", "-c", test_uri, "domstate", name],
-                    stderr=subprocess.STDOUT, timeout=5
-                ).decode().strip()
-                results.append(f"VM '{vm.get('id', name)}' = {state}")
+            if not isinstance(name, str):
+                continue
+            name = name.strip()
+            if not name:
+                continue
+            state = virsh_cmd(test_uri, ["domstate", "--", name])
+            if _is_virsh_error(state):
+                return jsonify({"status": "error", "message": state})
+            results.append(f"VM '{vm.get('id', name)}' = {state}")
         return jsonify({"status": "success", "message": " | ".join(results)})
-    except subprocess.CalledProcessError as e:
-        out = e.output.decode().strip() if e.output else str(e)
-        return jsonify({"status": "error", "message": out})
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)})
 
 
 @app.route("/api/config/list-domains", methods=["POST"])
 @requires_auth
+@require_same_origin
 def api_list_domains():
-    data = request.get_json(force=True, silent=True) or {}
-    test_uri = data.get("libvirt_uri", config.get_config()["libvirt_uri"])
+    data, err = _parse_json_object()
+    if err:
+        return err
+    cfg = config.get_config()
+    test_uri = _normalize_libvirt_uri(data.get("libvirt_uri"), cfg)
     try:
-        details = list_domain_details(test_uri)
-        domains = [item.get("name", "") for item in details if item.get("name")]
+        if data.get("refresh"):
+            details = list_domain_details(test_uri, use_cache=False)
+        else:
+            details = list_domain_details(test_uri)
+        if not isinstance(details, list):
+            details = []
+        domains = [item.get("name", "") for item in details
+                   if isinstance(item, dict) and item.get("name")]
         return jsonify({"status": "success", "domains": domains, "details": details})
     except Exception as e:
         return jsonify({"status": "error", "message": str(e), "domains": [], "details": []})
@@ -312,8 +511,12 @@ def api_list_domains():
 def _gen_bat(vm, include_sleep=True):
     """生成 Windows 客户端一键配置脚本 (.bat) — 全英文确保编码安全"""
     cfg = config.get_config()
-    host = resolve_web_host(cfg, request).rstrip("/")
-    vm_id = vm["id"]
+    host = _sanitize_bat_value(
+        resolve_web_host(cfg, request).rstrip("/"), 255
+    )
+    vm_id = _sanitize_bat_value(vm.get("id", ""), 64) or "vm"
+    vm_name = _sanitize_bat_value(vm.get("name", ""), 128)
+    safe_file_id = re.sub(r"[^A-Za-z0-9_.-]", "", str(vm.get("id", "")))[:64] or "vm"
 
     def _ex(line):
         """Escape cmd special chars for echo inside parenthesized block.
@@ -332,6 +535,8 @@ def _gen_bat(vm, include_sleep=True):
     def _xml_block(filename, task_trigger, command, arguments):
         """Generate a parenthesized echo block that writes valid UTF-16 XML.
         All content must be ASCII-safe (no Chinese) to avoid CMD encoding issues."""
+        safe_command = xml_escape(command or "")
+        safe_arguments = xml_escape(arguments or "")
         lines = [
             '<?xml version="1.0" encoding="UTF-16"?>',
             '<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
@@ -356,8 +561,8 @@ def _gen_bat(vm, include_sleep=True):
             '<ExecutionTimeLimit>PT72H</ExecutionTimeLimit>'
             '<Priority>7</Priority>'
             '</Settings>',
-            f'<Actions Context="Author"><Exec><Command>{command}</Command>'
-            f'<Arguments>{arguments}</Arguments></Exec></Actions>',
+            f'<Actions Context="Author"><Exec><Command>{safe_command}</Command>'
+            f'<Arguments>{safe_arguments}</Arguments></Exec></Actions>',
             '</Task>',
         ]
         parts = [f'del "%TEMP%\\{filename}" >nul 2>&1', '(']
@@ -370,10 +575,12 @@ def _gen_bat(vm, include_sleep=True):
     time_sync_block = _xml_block(
         "RdpBuddy_TimeSync.xml", "RemoteConnect", "w32tm.exe", "/resync",
     )
-    sleep_url = f"http://{host}/sleep?vm={vm_id}&token={cfg.get('sleep_token', '')}"
-    # '&' must be XML-escaped inside the task XML; Task Scheduler decodes it
-    # back when passing arguments to curl.exe (no cmd shell at runtime).
-    sleep_args = f"-m 5 {sleep_url}".replace("&", "&amp;")
+    sleep_token = _sanitize_bat_value(cfg.get("sleep_token", ""), 256)
+    sleep_url = (f"http://{host}/sleep?vm={quote(vm_id, safe='')}"
+                 f"&token={quote(sleep_token, safe='')}")
+    # XML escaping happens in _xml_block before cmd echo escaping; Task
+    # Scheduler decodes it when passing arguments to curl.exe.
+    sleep_args = f"-m 5 {sleep_url}"
     sleep_block = _xml_block(
         "RdpBuddy_Sleep.xml", "RemoteDisconnect", "curl.exe", sleep_args,
     )
@@ -398,9 +605,9 @@ chcp 437 >nul
 :: ===================================================
 :: RDP Buddy - Client Setup Script
 :: Generated: {time.strftime("%Y-%m-%d %H:%M")}
-:: VM ID: {vm_id}
-:: VM Name: {vm["name"]}
-:: Host: {host}
+:: VM ID: {_ex(vm_id)}
+:: VM Name: {_ex(vm_name)}
+:: Host: {_ex(host)}
 :: ===================================================
 
 :: --- Admin check ---
@@ -414,7 +621,7 @@ if '%errorlevel%' NEQ '0' (
 echo.
 echo =============================================
 echo    RDP Buddy - Client Configuration Tool
-echo    VM: {vm_id} @ {_ex(host)}
+echo    VM: {_ex(vm_id)} @ {_ex(host)}
 echo =============================================
 echo.
 
@@ -450,7 +657,7 @@ echo.
 echo ===================================================
 echo Configuration complete!
 echo.
-echo VM: {vm_id} ({_ex(vm["name"])})
+echo VM: {_ex(vm_id)} ({_ex(vm_name)})
 echo Host: {_ex(host)}
 echo.
 echo Tasks created:
@@ -464,7 +671,7 @@ pause
     return Response(
         bat,
         mimetype="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="RdpBuddy_{vm_id}.bat"'}
+        headers={"Content-Disposition": f'attachment; filename="RdpBuddy_{safe_file_id}.bat"'}
     )
 
 
@@ -504,9 +711,10 @@ if __name__ == "__main__":
 
     # Web
     port = cfg["web_port"]
-    debug = cfg.get("debug", False)
     vm_count = len(cfg.get("vms", []))
     print(f"[Web] 管理页面: http://localhost:{port}  (已配置 {vm_count} 台 VM)")
     if cfg.get("web_username"):
         print("[Web] 已启用 Basic Auth")
-    app.run(host="0.0.0.0", port=port, debug=debug, use_reloader=False)
+    else:
+        print("[Web] 警告: 未启用 Basic Auth，请配置用户名和密码")
+    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)

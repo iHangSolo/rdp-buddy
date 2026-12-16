@@ -20,3 +20,5 @@ LICENSE
 config.json
 *.jsonl
 data/
+tests/
+.github/

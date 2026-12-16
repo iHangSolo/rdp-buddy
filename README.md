@@ -96,6 +96,8 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - WEB_PORT=9090             # Web 控制台端口
+      - WEB_USERNAME=${WEB_USERNAME:-}   # 可选；留空时首次启动自动生成 admin 密码并打印日志
+      - WEB_PASSWORD=${WEB_PASSWORD:-}
     volumes:
       - /var/run/libvirt/libvirt-sock:/var/run/libvirt/libvirt-sock   # 配置宿主机libvirt-sock
       - ./data:/app/data          # 持久化:配置/日志/连接追踪持久化
@@ -117,6 +119,8 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - WEB_PORT=9090                 # Web 控制台端口（优先于 config.json）
+      - WEB_USERNAME=${WEB_USERNAME:-}   # 可选；留空时首次启动自动生成 admin 密码并打印日志
+      - WEB_PASSWORD=${WEB_PASSWORD:-}
     volumes:
       - /var/run/libvirt/libvirt-sock:/var/run/libvirt/libvirt-sock   # 配置宿主机libvirt-sock
       - ./data:/app/data              # 持久化:配置/日志/连接追踪持久化
@@ -131,10 +135,12 @@ docker compose up -d
 
 > 仓库内也附了示例 [`docker-compose.hub.yml`](docker-compose.hub.yml)
 
+> 镜像由 GitHub Actions 自动构建发布：推送代码到 `main` 或创建 `v*` 标签后，会触发多架构（amd64/arm64）构建并推送 `yuhang1/rdp-buddy:latest`。
+
 ### 初次配置
 
 1. 打开 Web 控制台 `http://<宿主机IP>:9090`
-2. **系统设置** → 先设置 `web_username` / `web_password`（默认无鉴权，务必设置）
+2. 首次启动会自动生成 `admin` 账号和随机密码并打印到容器日志（`docker logs rdp-buddy`）；也可通过 `WEB_USERNAME` / `WEB_PASSWORD` 环境变量预设，或登录后在 **系统设置** 中修改凭据/显式关闭鉴权
 3. 添加虚拟机：填名称、IP、代理端口，或在「虚拟机配置」页直接从 libvirt 域列表选择
 4. 在 VM 卡片上点「下载脚本」，把 `.bat` 拷贝进 Windows 虚拟机，**右键以管理员身份运行**
 5. 完成。平时 VM 挂起，`mstsc` 连代理端口自动唤醒；断开即挂起（或等空闲超时）
@@ -178,7 +184,7 @@ docker compose up -d
 | `libvirt_uri` | libvirt 连接 URI，默认 `qemu:///system` |
 | `web_port` / `WEB_PORT` | Web 控制台端口（环境变量优先） |
 | `web_host` | 对外展示的宿主机地址（用于生成脚本，留空自动探测） |
-| `web_username` / `web_password` | Web 控制台 Basic Auth（留空则无鉴权） |
+| `web_username` / `web_password` | Web 控制台 Basic Auth；首次启动自动生成，显式清空则关闭鉴权；支持 `WEB_USERNAME` / `WEB_PASSWORD` 环境变量 |
 | `sleep_token` | `/sleep` 回调令牌，**首次启动自动生成** |
 | `CONFIG_PATH` / `LOG_PATH` / `TRACE_PATH` | 各数据文件路径（默认 `/app/data/` 下） |
 | `INITIAL_PAYLOAD_FIRST_TIMEOUT` / `INITIAL_PAYLOAD_LINGER_TIMEOUT` | 首包等待参数，避免把慢启动误判为空连接 |
@@ -219,6 +225,10 @@ docker compose up -d
 ├── connection_traces.py   # 每连接一条的结构化追踪日志
 ├── templates/index.html   # Web 控制台（单页）
 ├── static/app.js          # 前端逻辑
+├── static/utils.js        # 前端安全转义/端口分配等公共工具
+├── requirements.txt       # Python 依赖（Flask 版本锁定）
+├── tests/                 # 离线单元测试（后端 + 前端工具）
+├── .github/workflows/     # CI 与 Docker Hub 自动构建发布
 ├── Dockerfile
 └── docker-compose.yml
 ```
@@ -226,7 +236,7 @@ docker compose up -d
 ## 注意事项
 
 - **仅支持 Linux + libvirt/KVM 宿主机**：容器需挂载 `libvirt-sock` 并使用 host 网络；不支持 macOS/Windows 上的 Docker Desktop
-- **默认 Web 控制台无鉴权**，对外暴露前务必在系统设置中配置用户名密码
+- **首次启动自动生成随机管理员密码**并打印到容器日志；对外暴露前请妥善保存并修改凭据
 - 容器以 root 运行（访问 libvirt socket 所需），请评估暴露面
 - 空闲检测基于**真实转发流量**，不猜测残留连接，避免误挂起长时间在线会话
 
@@ -246,7 +256,7 @@ It gives each Windows VM a dedicated RDP proxy port, **wakes the VM on connect**
 - **Windows client script** — one-click `.bat` that creates scheduled tasks to NTP-sync on RDP connect and suspend the VM on disconnect
 - **Hot-reload config** — listener ports are reconciled live when VMs are added, removed, or re-ported
 
-**Requirements:** Linux host with libvirt/KVM, Docker with host networking and the libvirt socket mounted. Set web credentials before exposing the console.
+**Requirements:** Linux host with libvirt/KVM, Docker with host networking and the libvirt socket mounted. On first start an `admin` password is generated and printed to container logs; set `WEB_USERNAME` / `WEB_PASSWORD` or change credentials in System Settings before exposing the console.
 
 ## License
 

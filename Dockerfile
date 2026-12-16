@@ -8,8 +8,9 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
-# 安装 Web 服务必需的 Flask 依赖
-RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ flask
+# 安装 Web 服务必需的 Flask 依赖（版本锁定见 requirements.txt）
+COPY requirements.txt /app/
+RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ -r requirements.txt
 
 # 拷贝项目文件
 COPY *.py /app/

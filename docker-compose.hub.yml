@@ -8,6 +8,9 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - WEB_PORT=9090
+      # 可选：管理后台 Basic Auth 凭据；留空时首次启动自动生成并打印到日志。
+      - WEB_USERNAME=${WEB_USERNAME:-}
+      - WEB_PASSWORD=${WEB_PASSWORD:-}
       - TRACE_PATH=/app/data/connection_traces.jsonl
       - INITIAL_PAYLOAD_FIRST_TIMEOUT=2
       - INITIAL_PAYLOAD_LINGER_TIMEOUT=30

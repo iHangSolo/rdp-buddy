@@ -10,6 +10,10 @@ services:
       - TZ=Asia/Shanghai
       # 优先于 config.json，改端口只需改这里然后 docker compose up -d
       - WEB_PORT=9090
+      # 可选：通过环境变量初始化/覆盖管理后台 Basic Auth 凭据；
+      # 留空时首次启动会自动生成随机管理员密码并输出到容器日志。
+      - WEB_USERNAME=${WEB_USERNAME:-}
+      - WEB_PASSWORD=${WEB_PASSWORD:-}
       # 连接观测日志（宿主机映射到 /vol3/1000/Docker/appdata/rdp-buddy/connection_traces.jsonl）
       - TRACE_PATH=/app/data/connection_traces.jsonl
       # 首包等待参数：避免把预连接/慢启动过早记成空连接
