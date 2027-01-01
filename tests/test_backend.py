@@ -87,6 +87,61 @@ class ConfigTests(IsolatedTestCase):
         self.assertTrue(cfg["auth_initialized"])
         self.assertTrue(os.path.exists(self.config_path))
 
+    def test_password_only_env_defaults_to_admin(self):
+        os.environ["WEB_PASSWORD"] = "EnvSecret123!"
+        cfg = self.load_default_config()
+        self.assertEqual(cfg["web_username"], "admin")
+        self.assertEqual(cfg["web_password"], "EnvSecret123!")
+        self.assertTrue(cfg["auth_initialized"])
+
+    def test_password_only_loaded_config_defaults_to_admin(self):
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "web_username": "",
+                    "web_password": "DiskSecret123!",
+                    "auth_initialized": True,
+                },
+                f,
+            )
+        cfg = self.load_default_config()
+        self.assertEqual(cfg["web_username"], "admin")
+        self.assertEqual(cfg["web_password"], "DiskSecret123!")
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertEqual(persisted["web_username"], "admin")
+
+    def test_password_only_update_defaults_to_admin(self):
+        self.load_default_config()
+        updated = config.update_config({"web_username": "", "web_password": "NewSecret123!"})
+        self.assertEqual(updated["web_username"], "admin")
+        self.assertEqual(updated["web_password"], "NewSecret123!")
+
+    def test_explicitly_clearing_both_credentials_disables_auth(self):
+        self.load_default_config()
+        updated = config.update_config({"web_username": "", "web_password": ""})
+        self.assertEqual(updated["web_username"], "")
+        self.assertEqual(updated["web_password"], "")
+        self.assertTrue(updated["auth_initialized"])
+        reloaded = self.load_default_config()
+        self.assertEqual(reloaded["web_username"], "")
+        self.assertEqual(reloaded["web_password"], "")
+
+    def test_password_override_preserves_existing_username(self):
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "web_username": "opsuser",
+                    "web_password": "OldSecret123!",
+                    "auth_initialized": True,
+                },
+                f,
+            )
+        os.environ["WEB_PASSWORD"] = "RotatedSecret456!"
+        cfg = self.load_default_config()
+        self.assertEqual(cfg["web_username"], "opsuser")
+        self.assertEqual(cfg["web_password"], "RotatedSecret456!")
+
     def test_corrupt_json_backed_up_and_original_not_overwritten(self):
         original = "{not valid json"
         with open(self.config_path, "w", encoding="utf-8") as f:
@@ -895,6 +950,21 @@ class AppTests(IsolatedTestCase):
         self.assertEqual(self.client.get("/api/config", headers={"Authorization": bad}).status_code, 401)
         self.assertTrue(app_module.check_auth("admin", "pass123"))
         self.assertFalse(app_module.check_auth("admin", "nope"))
+
+    def test_password_only_requires_auth(self):
+        config._cfg["web_username"] = ""
+        config._cfg["web_password"] = "OnlyPass123!"
+        self.assertEqual(self.client.get("/api/config").status_code, 401)
+        import base64
+        good = "Basic " + base64.b64encode(b"admin:OnlyPass123!").decode()
+        bad_pw = "Basic " + base64.b64encode(b"admin:wrong").decode()
+        bad_user = "Basic " + base64.b64encode(b"other:OnlyPass123!").decode()
+        self.assertEqual(self.client.get("/api/config", headers={"Authorization": good}).status_code, 200)
+        self.assertEqual(self.client.get("/api/config", headers={"Authorization": bad_pw}).status_code, 401)
+        self.assertEqual(self.client.get("/api/config", headers={"Authorization": bad_user}).status_code, 401)
+        self.assertTrue(app_module.check_auth("admin", "OnlyPass123!"))
+        self.assertFalse(app_module.check_auth("", "OnlyPass123!"))
+        self.assertFalse(app_module.check_auth("admin", "wrong"))
 
     def test_gen_bat_sanitizes_control_chars_xml_and_filename(self):
         config._cfg["vms"][0]["name"] = "bad\r\necho pwned"
