@@ -461,6 +461,7 @@ def _build_updated_candidate(payload):
                 f"VM {vm.get('id', '')} 的 rdp_port {vm.get('rdp_port')} 与 web_port 冲突"
             )
 
+    _normalize_web_credentials(candidate)
     # 鉴权状态一旦初始化即保持为 True；显式清空凭据表示用户主动关闭鉴权
     candidate["auth_initialized"] = True
     return candidate
@@ -620,6 +621,14 @@ def _write_config_atomic(cfg):
         raise ConfigSaveError(f"保存配置文件失败: {e}") from e
 
 
+def _normalize_web_credentials(cfg):
+    """Ensure password-only configs still enforce Basic Auth under default 'admin'."""
+    if cfg.get("web_password") and not cfg.get("web_username"):
+        cfg["web_username"] = "admin"
+        return True
+    return False
+
+
 def _apply_env_overrides(cfg=None):
     with _cfg_lock:
         target = _cfg if cfg is None else cfg
@@ -645,13 +654,15 @@ def _apply_env_overrides(cfg=None):
             else:
                 target[key] = val
                 target["auth_initialized"] = True
+        if _normalize_web_credentials(target):
+            print("[Config] 仅配置了 WEB_PASSWORD 而未设置 WEB_USERNAME，默认使用用户名: admin")
 
 
 def _ensure_auth_initialized(cfg=None):
     with _cfg_lock:
         target = _cfg if cfg is None else cfg
         if target.get("auth_initialized"):
-            return False
+            return _normalize_web_credentials(target)
         username = target.get("web_username") or ""
         password = target.get("web_password") or ""
         if not username and not password and (os.getenv("WEB_USERNAME") or os.getenv("WEB_PASSWORD")):
@@ -669,6 +680,7 @@ def _ensure_auth_initialized(cfg=None):
             print(f"[Config] 密码:   {password}")
             print("[Config] 请妥善保存该密码，可在系统设置中修改凭据或显式关闭鉴权。")
             print("[Config] ============================================================")
+        _normalize_web_credentials(target)
         target["auth_initialized"] = True
         return True
 

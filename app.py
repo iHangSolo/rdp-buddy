@@ -111,11 +111,15 @@ def _auth_bytes(value):
     return value.encode("utf-8", "replace")
 
 
+def _web_auth_enabled(cfg):
+    return bool(cfg.get("web_username") or cfg.get("web_password"))
+
+
 def check_auth(username, password):
     cfg = config.get_config()
-    expected_username = cfg.get("web_username")
-    if not expected_username:
+    if not _web_auth_enabled(cfg):
         return True
+    expected_username = cfg.get("web_username") or "admin"
     expected_password = cfg.get("web_password") or ""
     username_ok = hmac.compare_digest(_auth_bytes(username),
                                       _auth_bytes(expected_username))
@@ -128,7 +132,7 @@ def requires_auth(f):
     @wraps(f)
     def decorated(*args, **kwargs):
         cfg = config.get_config()
-        if cfg.get("web_username"):
+        if _web_auth_enabled(cfg):
             auth = request.authorization
             if not auth or not check_auth(auth.username, auth.password):
                 return "请登录", 401, {"WWW-Authenticate": 'Basic realm="RDP Buddy"'}
@@ -550,7 +554,7 @@ if __name__ == "__main__":
     port = cfg["web_port"]
     vm_count = len(cfg.get("vms", []))
     print(f"[Web] 管理页面: http://localhost:{port}  (已配置 {vm_count} 台 VM)")
-    if cfg.get("web_username"):
+    if _web_auth_enabled(cfg):
         print("[Web] 已启用 Basic Auth")
     else:
         print("[Web] 警告: 未启用 Basic Auth，请配置用户名和密码")
